@@ -99,7 +99,7 @@ export interface ProtocolConfig {
   debug?: (msg: string) => void;
   onHeader?: (header: ProtocolHeader) => void;
   onPacket?: () => void;
-  onHandshakeComplete?: (algorithms?: NegotiatedAlgorithms) => void;
+  onHandshakeComplete?: (algorithms: NegotiatedAlgorithms) => void;
   messageHandlers?: ProtocolHandlers;
   offer?: KexAlgorithms;
   ident?: string | Uint8Array;
@@ -159,7 +159,7 @@ export class Protocol extends EventEmitter implements FatalErrorProtocol, Handle
   _onError?: (err: Error) => void;
   private _onHeader?: (header: ProtocolHeader) => void;
   private _onPacket?: () => void;
-  private _onHandshakeComplete?: (algorithms?: NegotiatedAlgorithms) => void;
+  private _onHandshakeComplete?: (algorithms: NegotiatedAlgorithms) => void;
   private _hostVerifier?: (key: Uint8Array) => boolean | Promise<boolean>;
 
   // State
@@ -699,7 +699,7 @@ export class Protocol extends EventEmitter implements FatalErrorProtocol, Handle
     this._kexinit = undefined;
 
     // Notify handshake complete
-    this._onHandshakeComplete?.(this._kexHandler.state.algorithms);
+    this._onHandshakeComplete?.(this._kexHandler.state.algorithms!);
   }
 
   /**

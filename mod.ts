@@ -73,6 +73,7 @@ export type {
   DisconnectReason,
   TerminalMode,
 } from './src/protocol/constants.ts';
+export type { NegotiatedAlgorithms } from './src/protocol/kex.ts';
 
 // ─── SFTP ─────────────────────────────────────────────────────────────────────
 export { MAX_SERVER_BUFFERED, SFTP } from './src/protocol/sftp/SFTP.ts';

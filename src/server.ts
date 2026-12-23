@@ -31,6 +31,7 @@ import {
   SUPPORTED_MAC,
   SUPPORTED_SERVER_HOST_KEY,
 } from './protocol/constants.ts';
+import type { NegotiatedAlgorithms } from './protocol/kex.ts';
 import { isParsedKey, type ParsedKey, parseKey } from './protocol/keyParser.ts';
 import {
   ChannelManager,
@@ -455,7 +456,7 @@ export interface ConnectionEvents {
   end: [];
   close: [];
   greeting: [string];
-  handshake: [unknown];
+  handshake: [NegotiatedAlgorithms];
   rekey: [];
   authentication: [AuthenticationContext];
   ready: [];
@@ -1338,7 +1339,7 @@ export class Connection extends EventEmitter<ConnectionEvents> {
         if (++exchanges > 1) {
           this.emit('rekey');
         }
-        this.emit('handshake', algorithms ? { serverHostKey: algorithms.serverHostKey } : {});
+        this.emit('handshake', algorithms);
       },
       debug,
       messageHandlers: handlers,

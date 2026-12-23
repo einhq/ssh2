@@ -33,6 +33,7 @@ import {
   SUPPORTED_MAC,
   SUPPORTED_SERVER_HOST_KEY,
 } from './protocol/constants.ts';
+import type { NegotiatedAlgorithms } from './protocol/kex.ts';
 import { type ParsedKey, parseKey } from './protocol/keyParser.ts';
 import { Protocol, type ProtocolConfig } from './protocol/Protocol.ts';
 import { SFTP } from './protocol/sftp/mod.ts';
@@ -299,7 +300,7 @@ export interface ClientEvents {
   timeout: [];
   banner: [string];
   greeting: [string];
-  handshake: [unknown];
+  handshake: [NegotiatedAlgorithms];
   rekey: [];
   hostkeys: [ParsedKey[]];
   'change password': [string, (newPassword: string) => void];
@@ -618,7 +619,7 @@ export class Client extends EventEmitter<ClientEvents> {
       },
       onHandshakeComplete: (algorithms) => {
         this._exchanges++;
-        this.emit('handshake', algorithms ? { serverHostKey: algorithms.serverHostKey } : {});
+        this.emit('handshake', algorithms);
         if (this._exchanges === 1) {
           // Request user auth service only on first handshake
           this._protocol!.service('ssh-userauth');

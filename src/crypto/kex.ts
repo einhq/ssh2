@@ -1,20 +1,25 @@
 /**
  * Key Exchange Primitives for SSH
  *
- * Implements ECDH (P-256, P-384, P-521), X25519, and DH key exchange
- * using the Web Crypto API.
+ * Implements ML-KEM-768 with X25519, ECDH (P-256, P-384, P-521), X25519, and DH
+ * key exchange using the Web Crypto API.
  */
 
-import { allocBytes } from '../utils/binary.ts';
+import { allocBytes, concatBytes } from '../utils/binary.ts';
+import { hash } from './hash.ts';
 import { randomBytes } from './random.ts';
 
 /**
  * Key exchange result with public key and shared secret computation
  */
 export interface KeyExchangeResult {
-  /** Our public key to send to peer */
+  /**
+   * What to send to the peer: our public key. The server's side of an exchange
+   * with a KEM answers the client's key, so there it is empty until
+   * computeSecret() has resolved.
+   */
   publicKey: Uint8Array;
-  /** Compute shared secret from peer's public key */
+  /** Compute shared secret from what the peer sent */
   computeSecret(peerPublicKey: Uint8Array): Promise<Uint8Array>;
 }
 
@@ -109,6 +114,115 @@ export class X25519Exchange implements KeyExchange {
       },
     };
   }
+}
+
+/** `crypto.subtle`'s ML-KEM operations, which TypeScript's library does not declare. */
+interface KemSubtle {
+  generateKey(algorithm: string, extractable: boolean, usages: string[]): Promise<CryptoKeyPair>;
+  exportKey(format: 'raw-public', key: CryptoKey): Promise<ArrayBuffer>;
+  importKey(
+    format: 'raw-public',
+    keyData: Uint8Array,
+    algorithm: string,
+    extractable: boolean,
+    usages: string[],
+  ): Promise<CryptoKey>;
+  encapsulateBits(
+    algorithm: string,
+    key: CryptoKey,
+  ): Promise<{ sharedKey: ArrayBuffer; ciphertext: ArrayBuffer }>;
+  decapsulateBits(algorithm: string, key: CryptoKey, ciphertext: Uint8Array): Promise<ArrayBuffer>;
+}
+
+const ML_KEM = 'ML-KEM-768';
+const ML_KEM_PUBLIC_KEY_LENGTH = 1184;
+const ML_KEM_CIPHERTEXT_LENGTH = 1088;
+const X25519_PUBLIC_KEY_LENGTH = 32;
+
+/**
+ * Hybrid post-quantum key exchange, `mlkem768x25519-sha256`
+ * (draft-ietf-sshm-mlkem-hybrid-kex): the secret holds as long as either
+ * ML-KEM-768 or X25519 does.
+ *
+ * The client sends its ML-KEM encapsulation key and X25519 public key; the
+ * server answers with the ciphertext encapsulated to that key and its own X25519
+ * public key. The shared secret is SHA-256 of ML-KEM's secret followed by X25519's.
+ */
+export class MLKEM768X25519Exchange implements KeyExchange {
+  readonly name: string = 'mlkem768x25519-sha256';
+  readonly hashName: string = 'sha256';
+  private readonly isServer: boolean;
+  private readonly subtle = crypto.subtle as unknown as KemSubtle;
+
+  constructor(isServer: boolean) {
+    this.isServer = isServer;
+  }
+
+  generateKeyPair(): Promise<KeyExchangeResult> {
+    return this.isServer ? this.serverSide() : this.clientSide();
+  }
+
+  private async clientSide(): Promise<KeyExchangeResult> {
+    const x25519 = await new X25519Exchange().generateKeyPair();
+    const kem = await this.subtle.generateKey(ML_KEM, false, [
+      'encapsulateBits',
+      'decapsulateBits',
+    ]);
+    const kemPublicKey = new Uint8Array(await this.subtle.exportKey('raw-public', kem.publicKey));
+
+    return {
+      publicKey: concatBytes([kemPublicKey, x25519.publicKey]),
+      computeSecret: async (reply: Uint8Array): Promise<Uint8Array> => {
+        try {
+          const [ciphertext, x25519Key] = splitHybrid(reply, ML_KEM_CIPHERTEXT_LENGTH);
+          const kemSecret = await this.subtle.decapsulateBits(ML_KEM, kem.privateKey, ciphertext);
+          return await this.combine(kemSecret, await x25519.computeSecret(x25519Key));
+        } catch (e) {
+          throw new Error(`ML-KEM key exchange failed: ${(e as Error).message}`);
+        }
+      },
+    };
+  }
+
+  private async serverSide(): Promise<KeyExchangeResult> {
+    const x25519 = await new X25519Exchange().generateKeyPair();
+
+    const result: KeyExchangeResult = {
+      publicKey: allocBytes(0),
+      computeSecret: async (init: Uint8Array): Promise<Uint8Array> => {
+        try {
+          const [kemPublicKey, x25519Key] = splitHybrid(init, ML_KEM_PUBLIC_KEY_LENGTH);
+          const peerKey = await this.subtle.importKey('raw-public', kemPublicKey, ML_KEM, false, [
+            'encapsulateBits',
+          ]);
+          // encapsulateBits throws on a key that is not a valid encoding (FIPS 203, 7.2)
+          const kem = await this.subtle.encapsulateBits(ML_KEM, peerKey);
+          const secret = await this.combine(
+            kem.sharedKey,
+            await x25519.computeSecret(x25519Key),
+          );
+          result.publicKey = concatBytes([new Uint8Array(kem.ciphertext), x25519.publicKey]);
+          return secret;
+        } catch (e) {
+          throw new Error(`ML-KEM key exchange failed: ${(e as Error).message}`);
+        }
+      },
+    };
+    return result;
+  }
+
+  private combine(kemSecret: ArrayBuffer, x25519Secret: Uint8Array): Promise<Uint8Array> {
+    return hash(this.hashName, concatBytes([new Uint8Array(kemSecret), x25519Secret]));
+  }
+}
+
+/** The ML-KEM part, `kemLength` bytes, and the X25519 public key after it. */
+function splitHybrid(data: Uint8Array, kemLength: number): [Uint8Array, Uint8Array] {
+  const expected = kemLength + X25519_PUBLIC_KEY_LENGTH;
+  if (data.length !== expected) {
+    throw new Error(`expected ${expected} bytes, got ${data.length}`);
+  }
+  return [data.subarray(0, kemLength), data.subarray(kemLength)];
 }
 
 /**
@@ -397,10 +511,15 @@ export class DHExchange implements KeyExchange {
 }
 
 /**
- * Create a key exchange instance for the given algorithm name
+ * Create a key exchange instance for the given algorithm name and side of the
+ * connection. The sides differ only for an algorithm with a KEM.
  */
-export function createKeyExchange(algorithm: string): KeyExchange {
+export function createKeyExchange(algorithm: string, isServer = false): KeyExchange {
   switch (algorithm) {
+    // ML-KEM-768 with X25519
+    case 'mlkem768x25519-sha256':
+      return new MLKEM768X25519Exchange(isServer);
+
     // X25519 (Curve25519)
     case 'curve25519-sha256':
     case 'curve25519-sha256@libssh.org':
@@ -433,6 +552,7 @@ export function createKeyExchange(algorithm: string): KeyExchange {
  * List of supported key exchange algorithms (in preference order)
  */
 export const SUPPORTED_KEX_ALGORITHMS = [
+  'mlkem768x25519-sha256',
   'curve25519-sha256',
   'curve25519-sha256@libssh.org',
   'ecdh-sha2-nistp256',

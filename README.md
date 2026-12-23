@@ -474,15 +474,15 @@ import { Client, generateKeyPair, parseKey, Server } from 'jsr:@ein/ssh2-ts';
   `readyTimeout` or keepalives expire, and `'client-authentication'` once every configured auth
   method has been tried once (and a password provider `passwordAttempts` times) and failed.
 
-- **handshake**(negotiated: object) - Emitted when a handshake has completed (either initial or
-  rekey). `negotiated` contains the negotiated algorithms:
+- **handshake**(negotiated: NegotiatedAlgorithms) - Emitted when a handshake has completed (either
+  initial or rekey). `negotiated` contains the negotiated algorithms:
 
   ```ts ignore
   {
-    kex: 'curve25519-sha256',
-    srvHostKey: 'ssh-ed25519',
-    cs: { cipher: 'aes128-gcm', mac: '', compress: 'none', lang: '' },
-    sc: { cipher: 'aes128-gcm', mac: '', compress: 'none', lang: '' },
+    kex: 'mlkem768x25519-sha256',
+    serverHostKey: 'ssh-ed25519',
+    cs: { cipher: 'aes128-gcm@openssh.com', mac: '', compress: 'none' },
+    sc: { cipher: 'aes128-gcm@openssh.com', mac: '', compress: 'none' },
   }
   ```
 
@@ -633,7 +633,8 @@ import { Client, generateKeyPair, parseKey, Server } from 'jsr:@ein/ssh2-ts';
 
 - **rekey**() - A rekeying operation has completed.
 
-- **handshake**(negotiated: object) - Handshake completed.
+- **handshake**(negotiated: NegotiatedAlgorithms) - Handshake completed, with the algorithms chosen
+  as in the client's event.
 
 #### Connection methods
 
@@ -781,6 +782,7 @@ Server-specific (for exec/shell):
 
 **Default** (in preference order):
 
+- `mlkem768x25519-sha256`
 - `curve25519-sha256`
 - `curve25519-sha256@libssh.org`
 - `ecdh-sha2-nistp256`
@@ -791,6 +793,10 @@ Server-specific (for exec/shell):
 - `diffie-hellman-group18-sha512`
 
 **Also supported:** `diffie-hellman-group14-sha1`
+
+`mlkem768x25519-sha256` is the post-quantum hybrid of ML-KEM-768 and X25519 that OpenSSH prefers
+from 10.0 on: OpenSSH 10.1 and later warn when a connection has no such exchange. It is offered
+where the runtime's Web Crypto has ML-KEM-768, as Deno's does.
 
 The MODP groups run in JavaScript on the event loop, with a private exponent of twice the hash's
 bits as OpenSSH's: a group18 exchange costs about 80 ms there. A server that anyone can reach may
@@ -832,7 +838,8 @@ Almost all cryptography runs on Deno's built-in
 - SHA-1/SHA-256/SHA-384/SHA-512 hashing and HMAC
 - RSA and ECDSA key generation, signing, and verification
 - Ed25519 key generation, signing, and verification
-- Key exchange: X25519 (`curve25519-sha256`) and ECDH over P-256/P-384/P-521
+- Key exchange: ML-KEM-768 with X25519 (`mlkem768x25519-sha256`), X25519 (`curve25519-sha256`) and
+  ECDH over P-256/P-384/P-521
 - AES-CTR and AES-GCM (transport ciphers and private-key decryption). Deno's `node:crypto` also has
   AES-GCM, but at about a third of Web Crypto's speed (Deno 2.9.7: ~165 MB/s against ~600 MB/s for
   32 KiB packets one at a time)

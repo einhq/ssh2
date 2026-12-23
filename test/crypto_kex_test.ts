@@ -1,7 +1,7 @@
 /**
  * Unit tests for src/crypto/kex.ts
  *
- * Tests toMpint, X25519Exchange, ECDHExchange, DHExchange, and createKeyExchange
+ * Tests toMpint, X25519Exchange, MLKEM768X25519Exchange, ECDHExchange, DHExchange, and createKeyExchange
  * covering edge cases and error paths.
  */
 
@@ -16,6 +16,7 @@ import {
   createKeyExchange,
   DHExchange,
   ECDHExchange,
+  MLKEM768X25519Exchange,
   toMpint,
   X25519Exchange,
 } from '../src/crypto/kex.ts';
@@ -152,6 +153,67 @@ Deno.test('X25519Exchange: computeSecret with invalid key throws', async () => {
     Error,
     'X25519 key exchange failed',
   );
+});
+
+// =============================================================================
+// MLKEM768X25519Exchange
+// =============================================================================
+
+Deno.test('MLKEM768X25519Exchange: both sides reach the same 32-byte secret', async () => {
+  const client = await new MLKEM768X25519Exchange(false).generateKeyPair();
+  const server = await new MLKEM768X25519Exchange(true).generateKeyPair();
+  // ML-KEM-768 encapsulation key and X25519 public key
+  assertEquals(client.publicKey.length, 1184 + 32);
+
+  const serverSecret = await server.computeSecret(client.publicKey);
+  // ML-KEM-768 ciphertext and X25519 public key
+  assertEquals(server.publicKey.length, 1088 + 32);
+  const clientSecret = await client.computeSecret(server.publicKey);
+
+  assertEquals(clientSecret.length, 32);
+  assertEquals(clientSecret, serverSecret);
+});
+
+Deno.test('MLKEM768X25519Exchange: either half of the reply changes the secret', async () => {
+  const client = await new MLKEM768X25519Exchange(false).generateKeyPair();
+  const server = await new MLKEM768X25519Exchange(true).generateKeyPair();
+  const secret = await server.computeSecret(client.publicKey);
+
+  for (const at of [0, 1088]) {
+    const tampered = server.publicKey.slice();
+    tampered[at] ^= 1;
+    assertNotEquals(await client.computeSecret(tampered), secret);
+  }
+});
+
+Deno.test('MLKEM768X25519Exchange: a message of the wrong length is refused', async () => {
+  for (const isServer of [false, true]) {
+    const side = await new MLKEM768X25519Exchange(isServer).generateKeyPair();
+    const length = isServer ? 1184 + 32 : 1088 + 32;
+    for (const wrong of [0, 32, length - 1, length + 1]) {
+      await assertRejects(
+        () => side.computeSecret(new Uint8Array(wrong)),
+        Error,
+        `ML-KEM key exchange failed: expected ${length} bytes, got ${wrong}`,
+      );
+    }
+  }
+});
+
+Deno.test('MLKEM768X25519Exchange: an invalid key in either half is refused', async () => {
+  const { publicKey } = await new MLKEM768X25519Exchange(false).generateKeyPair();
+  const server = await new MLKEM768X25519Exchange(true).generateKeyPair();
+
+  // Coefficients of 4095, past ML-KEM's modulus of 3329
+  const badKem = publicKey.slice();
+  badKem.fill(0xff, 0, 1152);
+  await assertRejects(() => server.computeSecret(badKem), Error, 'ML-KEM key exchange failed');
+
+  // The all-zero point, which would make X25519's secret all zero
+  const badX25519 = publicKey.slice();
+  badX25519.fill(0, 1184);
+  await assertRejects(() => server.computeSecret(badX25519), Error, 'ML-KEM key exchange failed');
+  assertEquals(server.publicKey.length, 0);
 });
 
 // =============================================================================
@@ -344,6 +406,17 @@ Deno.test('DHExchange modp18: two sides agree, with an exponent short enough not
 // =============================================================================
 // createKeyExchange factory
 // =============================================================================
+
+Deno.test('createKeyExchange: mlkem768x25519-sha256 → MLKEM768X25519Exchange', () => {
+  const kex = createKeyExchange('mlkem768x25519-sha256', true);
+  assertInstanceOf(kex, MLKEM768X25519Exchange);
+  assertEquals(kex.name, 'mlkem768x25519-sha256');
+  assertEquals(kex.hashName, 'sha256');
+});
+
+Deno.test('mlkem768x25519-sha256 is offered first', () => {
+  assertEquals(DEFAULT_KEX[0], 'mlkem768x25519-sha256');
+});
 
 Deno.test('createKeyExchange: curve25519-sha256 → X25519Exchange', () => {
   const kex = createKeyExchange('curve25519-sha256');

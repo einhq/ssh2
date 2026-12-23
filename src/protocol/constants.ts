@@ -286,14 +286,21 @@ export const MAC_INFO: Record<string, MACInfo> = {
   'hmac-sha1-96': macInfo('sha1', 20, 12, false),
 };
 
+/** Whether the runtime's Web Crypto has ML-KEM-768, which Deno has and other runtimes may not. */
+const mlKemSupported: boolean =
+  globalThis.SubtleCrypto?.supports?.('encapsulateBits', 'ML-KEM-768') ??
+    false;
+
 /**
  * Default key-exchange algorithms (preferred order, Web Crypto API compatible).
+ * The post-quantum `mlkem768x25519-sha256` comes first where the runtime has ML-KEM-768.
  * Every entry here must have an implementation in createKeyExchange() — do not
  * advertise an algorithm we cannot perform, or a peer that selects it will fail
  * the handshake. Group-exchange (DH GEX) is intentionally absent: it is not
  * implemented.
  */
 export const DEFAULT_KEX = [
+  ...(mlKemSupported ? ['mlkem768x25519-sha256'] : []),
   'curve25519-sha256',
   'curve25519-sha256@libssh.org',
   'ecdh-sha2-nistp256',

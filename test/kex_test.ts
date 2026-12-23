@@ -3,7 +3,7 @@
  *
  * Unit tests for pure functions in src/protocol/kex.ts.
  * Tests createDefaultOffer, buildKexInit, parseKexInit,
- * negotiateAlgorithms, getKexHashAlgorithm, buildExchangeHashInput,
+ * negotiateAlgorithms, getKexHashAlgorithm, encodeSharedSecret, buildExchangeHashInput,
  * computeExchangeHash, deriveSessionKeys, and KexHandler.
  */
 
@@ -14,6 +14,7 @@ import {
   computeExchangeHash,
   createDefaultOffer,
   deriveSessionKeys,
+  encodeSharedSecret,
   getKexHashAlgorithm,
   type KexAlgorithms,
   KexHandler,
@@ -384,9 +385,8 @@ Deno.test('buildExchangeHashInput: different inputs produce different outputs', 
   assertEquals(a.every((v, i) => v === b[i]), false); // But different bytes
 });
 
-Deno.test('buildExchangeHashInput: sharedSecret with leading zeros (mpint stripping)', () => {
-  // SharedSecret with leading zeros - writeMpint strips them
-  const sharedSecretWithZeros = new Uint8Array([0x00, 0x00, 0x01, 0x02]);
+Deno.test('buildExchangeHashInput: ends with the encoded secret as it is', () => {
+  const encoded = new Uint8Array([0, 0, 0, 2, 0xff, 0x01]);
   const result = buildExchangeHashInput(
     'SSH-2.0-Client',
     'SSH-2.0-Server',
@@ -395,25 +395,29 @@ Deno.test('buildExchangeHashInput: sharedSecret with leading zeros (mpint stripp
     new Uint8Array(20),
     new Uint8Array(32),
     new Uint8Array(32),
-    sharedSecretWithZeros,
+    encoded,
   );
-  assertEquals(result instanceof Uint8Array, true);
+  assertEquals(result.slice(-encoded.length), encoded);
 });
 
-Deno.test('buildExchangeHashInput: sharedSecret MSB set (mpint positive padding)', () => {
-  // SharedSecret with MSB set — writeMpint adds a leading zero
-  const sharedSecretMSBSet = new Uint8Array([0xff, 0x01]);
-  const result = buildExchangeHashInput(
-    'SSH-2.0-Client',
-    'SSH-2.0-Server',
-    new Uint8Array(10),
-    new Uint8Array(10),
-    new Uint8Array(20),
-    new Uint8Array(32),
-    new Uint8Array(32),
-    sharedSecretMSBSet,
-  );
-  assertEquals(result instanceof Uint8Array, true);
+// =============================================================================
+// encodeSharedSecret
+// =============================================================================
+
+Deno.test('encodeSharedSecret: an mpint without leading zeros, positive', () => {
+  const encode = (
+    ...bytes: number[]
+  ) => [...encodeSharedSecret('curve25519-sha256', new Uint8Array(bytes))];
+  assertEquals(encode(0x00, 0x00, 0x01, 0x02), [0, 0, 0, 2, 0x01, 0x02]);
+  assertEquals(encode(0xff, 0x01), [0, 0, 0, 3, 0x00, 0xff, 0x01]);
+});
+
+Deno.test('encodeSharedSecret: mlkem768x25519-sha256 has a string of fixed length', () => {
+  const encode = (
+    ...bytes: number[]
+  ) => [...encodeSharedSecret('mlkem768x25519-sha256', new Uint8Array(bytes))];
+  assertEquals(encode(0x00, 0x00, 0x01, 0x02), [0, 0, 0, 4, 0x00, 0x00, 0x01, 0x02]);
+  assertEquals(encode(0xff, 0x01), [0, 0, 0, 2, 0xff, 0x01]);
 });
 
 // =============================================================================

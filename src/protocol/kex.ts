@@ -25,9 +25,19 @@ import {
 import { makeBufferParser } from './utils.ts';
 
 /**
- * Encode a byte array as an SSH mpint (used for shared secret in key derivation)
- * Per RFC 4253, the shared secret K must be encoded as mpint for key derivation
+ * Encode the shared secret K as the exchange hash and the key derivation take it:
+ * an mpint (RFC 4253), except for the hybrid ML-KEM exchange, whose secret is a
+ * hash and goes in as a string of fixed length.
  */
+export function encodeSharedSecret(kexAlgo: string, sharedSecret: Uint8Array): Uint8Array {
+  if (kexAlgo !== 'mlkem768x25519-sha256') return writeMpint(sharedSecret);
+  const buf = allocBytes(4 + sharedSecret.length);
+  writeUInt32BE(buf, sharedSecret.length, 0);
+  buf.set(sharedSecret, 4);
+  return buf;
+}
+
+/** Encode a byte array as an SSH mpint */
 function writeMpint(data: Uint8Array): Uint8Array {
   // Strip leading zeros
   let start = 0;
@@ -353,8 +363,7 @@ export async function deriveSessionKeys(
 ): Promise<SessionKeys> {
   const hashAlgo = getKexHashAlgorithm(algorithms.kex);
 
-  // Per RFC 4253 Section 7.2, K (shared secret) must be encoded as mpint for key derivation
-  const K = writeMpint(sharedSecret);
+  const K = encodeSharedSecret(algorithms.kex, sharedSecret);
 
   // Get required key/IV sizes from cipher info
   const csCipherInfo = CIPHER_INFO[algorithms.cs.cipher as keyof typeof CIPHER_INFO];
@@ -414,7 +423,7 @@ export async function deriveSessionKeys(
  * - I_C, I_S are client/server KEXINIT payloads
  * - K_S is the server's host key
  * - e, f are the client/server DH public values
- * - K is the shared secret
+ * - K is the shared secret, encoded by encodeSharedSecret()
  */
 export function buildExchangeHashInput(
   clientVersion: string,
@@ -424,7 +433,7 @@ export function buildExchangeHashInput(
   serverHostKey: Uint8Array,
   clientPublic: Uint8Array,
   serverPublic: Uint8Array,
-  sharedSecret: Uint8Array,
+  encodedSecret: Uint8Array,
 ): Uint8Array {
   const encoder = new TextEncoder();
   const parts: Uint8Array[] = [];
@@ -446,8 +455,6 @@ export function buildExchangeHashInput(
     return buf;
   }
 
-  // Note: writeMpint is defined at module level
-
   const vcBin = writeString(clientVersion);
   const vsBin = writeString(serverVersion);
   const icBin = writeBinary(clientKexinit);
@@ -455,7 +462,6 @@ export function buildExchangeHashInput(
   const ksBin = writeBinary(serverHostKey);
   const qcBin = writeBinary(clientPublic);
   const qsBin = writeBinary(serverPublic);
-  const kBin = writeMpint(sharedSecret);
 
   parts.push(vcBin);
   parts.push(vsBin);
@@ -464,7 +470,7 @@ export function buildExchangeHashInput(
   parts.push(ksBin);
   parts.push(qcBin);
   parts.push(qsBin);
-  parts.push(kBin);
+  parts.push(encodedSecret);
 
   return concatBytes(parts);
 }
@@ -481,7 +487,7 @@ export async function computeExchangeHash(
   serverHostKey: Uint8Array,
   clientPublic: Uint8Array,
   serverPublic: Uint8Array,
-  sharedSecret: Uint8Array,
+  encodedSecret: Uint8Array,
 ): Promise<Uint8Array> {
   const input = buildExchangeHashInput(
     clientVersion,
@@ -491,7 +497,7 @@ export async function computeExchangeHash(
     serverHostKey,
     clientPublic,
     serverPublic,
-    sharedSecret,
+    encodedSecret,
   );
 
   return await hash(hashAlgo, input);
@@ -587,7 +593,7 @@ export class KexHandler {
     }
 
     try {
-      this._state.exchange = createKeyExchange(this._state.algorithms.kex);
+      this._state.exchange = createKeyExchange(this._state.algorithms.kex, this._isServer);
       this._state.exchangeResult = await this._state.exchange.generateKeyPair();
       return this._state.exchangeResult;
     } catch (e) {
@@ -610,7 +616,8 @@ export class KexHandler {
       // Compute shared secret
       this._state.sharedSecret = await this._state.exchangeResult.computeSecret(peerPublicKey);
 
-      // Determine client/server public keys based on role
+      // Determine client/server public keys based on role. The server's is read after
+      // computeSecret(), which makes it when the algorithm has a KEM.
       const clientPublic = this._isServer ? peerPublicKey : this._state.exchangeResult.publicKey;
       const serverPublic = this._isServer ? this._state.exchangeResult.publicKey : peerPublicKey;
 
@@ -630,7 +637,7 @@ export class KexHandler {
         serverHostKey,
         clientPublic,
         serverPublic,
-        this._state.sharedSecret,
+        encodeSharedSecret(this._state.algorithms.kex, this._state.sharedSecret),
       );
 
       // First exchange hash becomes the session ID
