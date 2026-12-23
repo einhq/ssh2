@@ -1109,6 +1109,32 @@ Deno.test('CHANNEL_REQUEST: pty-req with terminal modes', () => {
   });
 });
 
+Deno.test('CHANNEL_REQUEST: pty-req skips an unknown mode, and ends the modes at opcode 160', () => {
+  const ptyReq = (modes: number[]) =>
+    payload(
+      MESSAGE.CHANNEL_REQUEST,
+      uint32BE(0),
+      sshString('pty-req'),
+      bool(true),
+      sshString('xterm'),
+      uint32BE(80),
+      uint32BE(24),
+      uint32BE(640),
+      uint32BE(480),
+      sshBytes(new Uint8Array(modes)),
+    );
+  const { proto, calls, errors } = mockProtocol();
+  const vintr = [TERMINAL_MODE.VINTR, 0, 0, 0, 3];
+  handlers[MESSAGE.CHANNEL_REQUEST](proto, ptyReq([100, 0, 0, 0, 1, ...vintr, 160, 9]));
+  assertEquals(calls[0].args[3].modes, { VINTR: 3 });
+  assertEquals(errors.length, 0);
+
+  // A mode cut short is malformed
+  handlers[MESSAGE.CHANNEL_REQUEST](proto, ptyReq([TERMINAL_MODE.VINTR, 0, 0]));
+  assertEquals(calls.length, 1);
+  assertEquals(errors, ['Inbound: Malformed CHANNEL_REQUEST packet']);
+});
+
 Deno.test('CHANNEL_REQUEST: window-change', () => {
   const { proto, calls } = mockProtocol();
   const p = payload(

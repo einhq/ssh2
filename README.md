@@ -731,7 +731,7 @@ connection too, also to one with `agentForward: false`.
   `MAX_SERVER_BUFFERED` (64 MiB) held, the session is closed with an `error`.
 
 - **pty**(accept, reject, info) - Client wants a pseudo-TTY. `info` contains `term`, `cols`, `rows`,
-  `width`, `height`, `modes`.
+  `width`, `height`, `modes` (an object of numbers by their names in `TERMINAL_MODE`).
 
 - **env**(accept, reject, info: { key: string; val: string }) - Client wants to set an environment
   variable.
@@ -796,7 +796,12 @@ Server-specific (for exec/shell):
 | `rows`   | number | `24`      | Number of rows    |
 | `width`  | number | `640`     | Width in pixels   |
 | `height` | number | `480`     | Height in pixels  |
-| `modes`  | object | `null`    | Terminal modes    |
+| `modes`  | object | none      | Terminal modes    |
+
+`modes` sets terminal modes by their names in `TERMINAL_MODE`, those of RFC 4254 section 8:
+`{ ECHO: 0, VINTR: 3 }` turns echo off and makes Ctrl-C the interrupt. A name that is not there, or
+a value that is not an integer from 0 to 4294967295, rejects the `exec()` or `shell()`. The server
+keeps its own setting for every mode left out.
 
 ### Utilities
 

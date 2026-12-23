@@ -578,7 +578,7 @@ Deno.test({
         width: 640, // Non-zero to avoid falsy || default in client.ts
         height: 480, // Non-zero to avoid falsy || default in client.ts
         term: 'vt220',
-        modes: {},
+        modes: { VINTR: 3, ECHO: 0, TTY_OP_OSPEED: 0xffffffff },
       };
 
       const conn = await connectWithPasswordAuth(ctx, 'Exec with pty set');
@@ -603,7 +603,7 @@ Deno.test({
                   height: number;
                   width: number;
                   term: string;
-                  modes: Uint8Array;
+                  modes: Record<string, number>;
                 },
               ) => {
                 assertEquals(info.rows, pty.rows);
@@ -611,6 +611,7 @@ Deno.test({
                 assertEquals(info.height, pty.height);
                 assertEquals(info.width, pty.width);
                 assertEquals(info.term, pty.term);
+                assertEquals(info.modes, pty.modes);
                 sawPty = true;
                 if (acceptPty) acceptPty();
               }),

@@ -2901,7 +2901,7 @@ export class Protocol extends EventEmitter implements FatalErrorProtocol, Handle
   }
 
   /**
-   * Request PTY
+   * Request PTY; `modes` as `encodeTerminalModes` makes them
    */
   pty(
     channel: number,
@@ -2910,17 +2910,15 @@ export class Protocol extends EventEmitter implements FatalErrorProtocol, Handle
     height: number,
     width: number,
     term: string,
-    _modes: Record<string, number> | null,
+    modes: Uint8Array,
   ): void {
     const termBytes = fromString(term);
-    // Simplified - no terminal modes for now
-    const modesBytes = new Uint8Array([0]); // TTY_OP_END
     const reqType = fromString('pty-req');
 
     // Sized from the request name: a byte too many here is trailing garbage
     // that OpenSSH refuses ("unexpected bytes remain"), closing the session
     const payload = allocBytes(
-      1 + 4 + 4 + reqType.length + 1 + 4 + termBytes.length + 4 + 4 + 4 + 4 + 4 + modesBytes.length,
+      1 + 4 + 4 + reqType.length + 1 + 4 + termBytes.length + 4 + 4 + 4 + 4 + 4 + modes.length,
     );
     let offset = 0;
 
@@ -2948,9 +2946,9 @@ export class Protocol extends EventEmitter implements FatalErrorProtocol, Handle
     offset += 4;
     writeUInt32BE(payload, height, offset);
     offset += 4;
-    writeUInt32BE(payload, modesBytes.length, offset);
+    writeUInt32BE(payload, modes.length, offset);
     offset += 4;
-    payload.set(modesBytes, offset);
+    payload.set(modes, offset);
 
     this._debug?.(`Outbound: Sending CHANNEL_REQUEST (pty-req, c:${channel})`);
     this._sendPacket(payload);

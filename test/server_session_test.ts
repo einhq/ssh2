@@ -6,7 +6,7 @@
  * src/server.ts and src/protocol/handlers.ts.
  */
 
-import { assertEquals, assertExists } from '@std/assert';
+import { assertEquals, assertExists, assertRejects } from '@std/assert';
 import { BaseAgent } from '../src/agent.ts';
 import type { Channel } from '../src/Channel.ts';
 import { Client } from '../src/client.ts';
@@ -626,6 +626,24 @@ Deno.test('session: pty-req is forwarded to session listener', async () => {
     channel.end();
 
     await done;
+  } finally {
+    await ctx.cleanup();
+  }
+});
+
+Deno.test('session: an unknown terminal mode rejects exec() and shell() before a session opens', async () => {
+  clearMustCallChecks();
+  const ctx = await createTestContext('unknown terminal mode');
+
+  try {
+    const conn = await connectWithPasswordAuth(ctx, 'unknown terminal mode');
+    let sessions = 0;
+    conn.on('session', () => sessions++);
+
+    const pty = { modes: { ECHOO: 0 } };
+    await assertRejects(() => ctx.client.exec('true', { pty }), Error, 'ECHOO');
+    await assertRejects(() => ctx.client.shell({ pty }), Error, 'ECHOO');
+    assertEquals(sessions, 0);
   } finally {
     await ctx.cleanup();
   }

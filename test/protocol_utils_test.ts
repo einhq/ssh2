@@ -2,16 +2,18 @@
  * Protocol Utils Tests
  *
  * Tests for makeError, doFatalError, makeBufferParser, readString,
- * sigSSHToASN1, convertSignature, writeUInt32LE, sliceBytes, copyBytes.
+ * sigSSHToASN1, convertSignature, writeUInt32LE, sliceBytes, copyBytes,
+ * encodeTerminalModes.
  */
 
-import { assertEquals, assertNotEquals } from '@std/assert';
+import { assertEquals, assertNotEquals, assertThrows } from '@std/assert';
 import { DISCONNECT_REASON } from '../src/protocol/constants.ts';
 import {
   bufferParser,
   convertSignature,
   copyBytes,
   doFatalError,
+  encodeTerminalModes,
   makeBufferParser,
   makeError,
   readString,
@@ -515,4 +517,29 @@ Deno.test('copyBytes: clamped when dest space is smaller than nb', () => {
   assertEquals(n, 2);
   assertEquals(dest[0], 10);
   assertEquals(dest[1], 20);
+});
+
+// =============================================================================
+// encodeTerminalModes tests
+// =============================================================================
+
+Deno.test('encodeTerminalModes: an opcode and a uint32 for each, then TTY_OP_END', () => {
+  assertEquals(encodeTerminalModes(), new Uint8Array([0]));
+  assertEquals(encodeTerminalModes({}), new Uint8Array([0]));
+  assertEquals(
+    encodeTerminalModes({ ECHO: 0, VINTR: 3, TTY_OP_OSPEED: 0xffffffff }),
+    new Uint8Array([53, 0, 0, 0, 0, 1, 0, 0, 0, 3, 129, 255, 255, 255, 255, 0]),
+  );
+});
+
+Deno.test('encodeTerminalModes: refuses a name that is not a mode', () => {
+  for (const name of ['ECHOO', 'echo', 'TTY_OP_END', 'toString']) {
+    assertThrows(() => encodeTerminalModes({ [name]: 1 }), Error, `Unknown terminal mode: ${name}`);
+  }
+});
+
+Deno.test('encodeTerminalModes: refuses a value that is not a uint32', () => {
+  for (const value of [-1, 1.5, NaN, 0x100000000, true as unknown as number]) {
+    assertThrows(() => encodeTerminalModes({ ECHO: value }), Error, 'Terminal mode ECHO must be');
+  }
 });

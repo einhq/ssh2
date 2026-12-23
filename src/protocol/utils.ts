@@ -7,7 +7,7 @@
 
 import { Ber, BerReader, BerWriter } from '../utils/ber.ts';
 import { allocBytes, readUInt32BE, toUtf8, writeUInt32BE } from '../utils/binary.ts';
-import { DISCONNECT_REASON } from './constants.ts';
+import { DISCONNECT_REASON, TERMINAL_MODE } from './constants.ts';
 
 /**
  * SSH Protocol Error with level and fatal flag
@@ -385,4 +385,28 @@ export function writeUInt32LE(buf: Uint8Array, value: number, offset: number): n
   buf[offset++] = value >>> 16;
   buf[offset++] = value >>> 24;
   return offset;
+}
+
+/**
+ * Encode terminal modes for a pty-req (RFC 4254 section 8): an opcode byte and a uint32 for
+ * each, then TTY_OP_END. Throws on a name that is not a mode of `TERMINAL_MODE`, and on a value
+ * that is not a uint32.
+ */
+export function encodeTerminalModes(modes?: Record<string, number> | null): Uint8Array {
+  const entries = Object.entries(modes ?? {});
+  const bytes = allocBytes(entries.length * 5 + 1);
+  let offset = 0;
+  for (const [name, value] of entries) {
+    if (name === 'TTY_OP_END' || !Object.hasOwn(TERMINAL_MODE, name)) {
+      throw new Error(`Unknown terminal mode: ${name}`);
+    }
+    if (!Number.isInteger(value) || value < 0 || value > 0xffffffff) {
+      throw new Error(`Terminal mode ${name} must be an integer from 0 to 4294967295: ${value}`);
+    }
+    bytes[offset++] = TERMINAL_MODE[name as keyof typeof TERMINAL_MODE];
+    writeUInt32BE(bytes, value, offset);
+    offset += 4;
+  }
+  bytes[offset] = TERMINAL_MODE.TTY_OP_END;
+  return bytes;
 }

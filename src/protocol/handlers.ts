@@ -1077,18 +1077,17 @@ export function createMessageHandlers(): MessageHandler[] {
             let modes: Record<string, number> | undefined = {};
             while (parser.avail()) {
               const opcode = parser.readByte();
-              if (opcode === TERMINAL_MODE.TTY_OP_END) break;
-              const modeName = TERMINAL_MODE_BY_VALUE[opcode!];
+              // From 160 on, RFC 4254 section 8 defines no argument to skip: the list ends there
+              if (opcode === undefined || opcode === TERMINAL_MODE.TTY_OP_END || opcode >= 160) {
+                break;
+              }
+              const modeName = TERMINAL_MODE_BY_VALUE[opcode];
               const value = parser.readUInt32BE();
-              if (
-                opcode === undefined ||
-                modeName === undefined ||
-                value === undefined
-              ) {
+              if (value === undefined) {
                 modes = undefined;
                 break;
               }
-              modes[modeName] = value;
+              if (modeName !== undefined) modes[modeName] = value;
             }
             if (modes !== undefined) {
               data = { term, cols, rows, width, height, modes };

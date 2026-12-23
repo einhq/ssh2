@@ -173,3 +173,35 @@ Deno.test({
     }
   },
 });
+
+Deno.test({
+  name: 'openssh sshd: exec() and shell() set the terminal modes of the pty',
+  ignore,
+  async fn() {
+    const key = await generateKeyPair('ed25519');
+    const sshd = await startSshd([key.public]);
+    try {
+      const client = await connect(sshd.port, key.private);
+      // Each is the opposite of a new pty's setting, or another character than its own
+      const pty = { modes: { ECHO: 0, IXON: 0, IXANY: 1, VINTR: 7, TTY_OP_OSPEED: 9600 } };
+      const settings = (out: string) => out.split(/[\s;]+/);
+
+      const plain = settings(await readAll((await client.exec('stty -a', { pty: true })).readable));
+      for (const setting of ['echo', 'ixon', '-ixany', '^C']) {
+        assert(plain.includes(setting), `${setting} in: ${plain.join(' ')}`);
+      }
+
+      const shell = await client.shell({ pty });
+      shell.write('stty -a; exit\n');
+      for (const channel of [await client.exec('stty -a', { pty }), shell]) {
+        const out = settings(await readAll(channel.readable));
+        for (const setting of ['-echo', '-ixon', 'ixany', '^G', '9600']) {
+          assert(out.includes(setting), `${setting} in: ${out.join(' ')}`);
+        }
+      }
+      client.end();
+    } finally {
+      await sshd.stop();
+    }
+  },
+});

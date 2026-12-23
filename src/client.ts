@@ -38,7 +38,7 @@ import type { NegotiatedAlgorithms } from './protocol/kex.ts';
 import { type ParsedKey, parseKey } from './protocol/keyParser.ts';
 import { Protocol, type ProtocolConfig } from './protocol/Protocol.ts';
 import { SFTP } from './protocol/sftp/mod.ts';
-import { makeBufferParser } from './protocol/utils.ts';
+import { encodeTerminalModes, makeBufferParser } from './protocol/utils.ts';
 import {
   ChannelManager,
   type ChannelOrCallback,
@@ -274,6 +274,10 @@ export interface PtyOptions {
   height?: number;
   width?: number;
   term?: string;
+  /**
+   * Terminal modes by their names in `TERMINAL_MODE`, such as `{ ECHO: 0, VINTR: 3 }`. A name
+   * that is not there, or a value that is not a uint32, rejects the call
+   */
   modes?: Record<string, number>;
 }
 
@@ -1560,6 +1564,8 @@ export class Client extends EventEmitter<ClientEvents> {
   exec(command: string, options?: ExecOptions): Promise<ClientChannel> {
     return new Promise((resolve, reject) => {
       const agentForward = this._forwardsAgent(options);
+      const ptyOpts = options?.pty === true ? {} : options?.pty;
+      const modes = encodeTerminalModes(ptyOpts ? ptyOpts.modes : null);
       this._openChannel('session', (err, channel) => {
         if (err) return reject(err);
 
@@ -1571,8 +1577,7 @@ export class Client extends EventEmitter<ClientEvents> {
         }
 
         // Set up PTY if requested
-        if (options?.pty) {
-          const ptyOpts = typeof options.pty === 'boolean' ? {} : options.pty;
+        if (ptyOpts) {
           this._protocol?.pty(
             channel.outgoing.id!,
             ptyOpts.rows || 24,
@@ -1580,7 +1585,7 @@ export class Client extends EventEmitter<ClientEvents> {
             ptyOpts.height || 480,
             ptyOpts.width || 640,
             ptyOpts.term || 'xterm',
-            ptyOpts.modes || null,
+            modes,
           );
         }
 
@@ -1607,6 +1612,10 @@ export class Client extends EventEmitter<ClientEvents> {
   shell(options?: ShellOptions): Promise<ClientChannel> {
     return new Promise((resolve, reject) => {
       const agentForward = this._forwardsAgent(options);
+      const ptyOpts = options?.pty === false
+        ? null
+        : (typeof options?.pty === 'object' ? options.pty : {});
+      const modes = encodeTerminalModes(ptyOpts?.modes);
       this._openChannel('session', (err, channel) => {
         if (err) return reject(err);
 
@@ -1618,10 +1627,7 @@ export class Client extends EventEmitter<ClientEvents> {
         }
 
         // Set up PTY
-        const ptyOpts = options?.pty === false
-          ? null
-          : (typeof options?.pty === 'object' ? options.pty : {});
-        if (ptyOpts !== null) {
+        if (ptyOpts) {
           this._protocol?.pty(
             channel.outgoing.id!,
             ptyOpts.rows || 24,
@@ -1629,7 +1635,7 @@ export class Client extends EventEmitter<ClientEvents> {
             ptyOpts.height || 480,
             ptyOpts.width || 640,
             ptyOpts.term || 'xterm',
-            ptyOpts.modes || null,
+            modes,
           );
         }
 

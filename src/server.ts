@@ -384,7 +384,7 @@ export interface SessionEvents {
       rows: number;
       width: number;
       height: number;
-      modes: Uint8Array;
+      modes: Record<string, number>;
     },
   ];
   'window-change': [
@@ -1058,7 +1058,7 @@ export class Connection extends EventEmitter<ConnectionEvents> {
                 rows: number;
                 width: number;
                 height: number;
-                modes: Uint8Array;
+                modes: Record<string, number>;
               },
             );
             return;
