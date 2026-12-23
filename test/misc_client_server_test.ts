@@ -737,3 +737,67 @@ Deno.test({
     verifyMustCallChecks();
   },
 });
+
+Deno.test('misc: a client connects through a forwardOut() channel of another', async () => {
+  const hostKey = await generateTestHostKeyEd25519();
+  const server = new Server({ hostKeys: [hostKey.parsedKey] }, (conn) => {
+    conn.on('authentication', (ctx) => ctx.accept());
+    conn.on('tcpip', async (accept, _reject, info) => {
+      const target = await Deno.connect({ hostname: info.destIP, port: info.destPort });
+      const channel = accept();
+      if (!channel) return target.close();
+      channel.readable.pipeTo(target.writable).catch(() => {});
+      channel.on('close', () => {
+        try {
+          target.close();
+        } catch {
+          // The other end closed it first
+        }
+      });
+      try {
+        for await (const chunk of target.readable) channel.write(chunk);
+      } catch {
+        // Closed with the channel
+      }
+      channel.end();
+    });
+    conn.on('session', (accept) => {
+      accept()?.on('exec', (accept, _reject, info) => {
+        const channel = accept();
+        if (!channel) return;
+        channel.write(`ran ${info.command}`);
+        channel.stderr.write('and said so');
+        channel.exit(0);
+        channel.end();
+      });
+    });
+  });
+  await server.listen(0, '127.0.0.1');
+  const { port } = server.address()!;
+
+  const first = new Client();
+  const second = new Client();
+  const hostVerifier = () => true;
+  await first.connect({ host: '127.0.0.1', port, username: 'one', hostVerifier });
+  await second.connect({
+    transport: await first.forwardOut('127.0.0.1', 12345, '127.0.0.1', port),
+    username: 'two',
+    hostVerifier,
+  });
+  const stream = await second.exec('uptime');
+  const [stdout, stderr] = await Promise.all([
+    new Response(stream.stdout).text(),
+    new Response(stream.stderr).text(),
+  ]);
+  assertEquals([stdout, stderr], ['ran uptime', 'and said so']);
+
+  const closed = [first, second].map((client) =>
+    new Promise<void>((resolve) => client.once('close', resolve))
+  );
+  second.end();
+  await closed[1];
+  first.end();
+  await closed[0];
+  server.close();
+  await new Promise((resolve) => setTimeout(resolve, 50));
+});

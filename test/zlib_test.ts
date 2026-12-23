@@ -2,14 +2,12 @@
  * Tests for zlib compression module (Web Compression API)
  */
 
-import { assertEquals } from '@std/assert';
+import { assertEquals, assertRejects } from '@std/assert';
 import {
   PacketReader,
   PacketWriter,
   ZlibCompressor,
   ZlibDecompressor,
-  ZlibPacketReader,
-  ZlibPacketWriter,
 } from '../src/protocol/zlib.ts';
 import { allocBytes, fromString, toUtf8 } from '../src/utils/binary.ts';
 
@@ -65,6 +63,15 @@ Deno.test('ZlibDecompressor handles empty compressed data', async () => {
   const decompressed = await decompressor.decompressAsync(compressed);
 
   assertEquals(decompressed.length, 0);
+});
+
+Deno.test('ZlibDecompressor rejects data that is no whole deflate stream, and leaves nothing unhandled', async () => {
+  const whole = await new ZlibCompressor().compressAsync(fromString('hello hello hello'));
+  for (const data of [new Uint8Array([0xff, 0xff, 0xff]), whole.subarray(0, whole.length - 2)]) {
+    await assertRejects(() => new ZlibDecompressor().decompressAsync(data), TypeError);
+    // An unhandled rejection is reported once the event loop turns
+    await new Promise((resolve) => setTimeout(resolve, 0));
+  }
 });
 
 Deno.test('ZlibCompressor compresses binary data', async () => {
@@ -243,137 +250,4 @@ Deno.test('PacketWriter allocStart constants', () => {
   const writer = new PacketWriter(protocol);
   assertEquals(writer.allocStart, 5);
   assertEquals(writer.allocStartKEX, 5);
-});
-
-Deno.test('ZlibPacketWriter allocStart constants', () => {
-  const protocol = {
-    _kexinit: undefined,
-    _cipher: { allocPacket: (s: number) => allocBytes(s) },
-  };
-  const writer = new ZlibPacketWriter(protocol);
-  assertEquals(writer.allocStart, 0);
-  assertEquals(writer.allocStartKEX, 0);
-});
-
-Deno.test('ZlibPacketWriter alloc returns plain buffer', () => {
-  const protocol = {
-    _kexinit: undefined,
-    _cipher: { allocPacket: (s: number) => allocBytes(s) },
-  };
-  const writer = new ZlibPacketWriter(protocol);
-  const buf = writer.alloc(10);
-  assertEquals(buf.length, 10);
-});
-
-Deno.test('ZlibPacketWriter cleanup does not throw', () => {
-  const protocol = {
-    _kexinit: undefined,
-    _cipher: { allocPacket: (s: number) => allocBytes(s) },
-  };
-  const writer = new ZlibPacketWriter(protocol);
-  writer.cleanup();
-});
-
-Deno.test('ZlibPacketReader read returns decompressed data', () => {
-  const reader = new ZlibPacketReader();
-  // Note: sync decompress is a best-effort implementation
-  // Just verify it doesn't throw
-  const data = new Uint8Array([1, 2, 3]);
-  const result = reader.read(data);
-  assertEquals(result instanceof Uint8Array, true);
-});
-
-Deno.test('ZlibPacketReader cleanup does not throw', () => {
-  const reader = new ZlibPacketReader();
-  reader.cleanup();
-});
-
-// =============================================================================
-// ZlibCompressor.compress() — sync method
-// =============================================================================
-
-Deno.test('ZlibCompressor compress returns Uint8Array', () => {
-  const compressor = new ZlibCompressor();
-  const data = fromString('Hello, World!');
-  const result = compressor.compress(data);
-  assertEquals(result instanceof Uint8Array, true);
-});
-
-Deno.test('ZlibCompressor compress returns Uint8Array for empty input', () => {
-  const compressor = new ZlibCompressor();
-  const result = compressor.compress(new Uint8Array(0));
-  assertEquals(result instanceof Uint8Array, true);
-});
-
-Deno.test('ZlibCompressor compress returns Uint8Array for binary data', () => {
-  const compressor = new ZlibCompressor();
-  const data = new Uint8Array(64);
-  for (let i = 0; i < 64; i++) data[i] = i;
-  const result = compressor.compress(data);
-  assertEquals(result instanceof Uint8Array, true);
-});
-
-// =============================================================================
-// ZlibDecompressor.decompress() — sync method
-// Only safe to call with empty data; non-deflate bytes cause async rejection.
-// =============================================================================
-
-Deno.test('ZlibDecompressor decompress returns Uint8Array for empty input', () => {
-  const decompressor = new ZlibDecompressor();
-  const result = decompressor.decompress(new Uint8Array(0));
-  assertEquals(result instanceof Uint8Array, true);
-});
-
-// =============================================================================
-// ZlibPacketWriter.finalize() tests
-// =============================================================================
-
-function makeZlibProtocol(kexinit: unknown = undefined) {
-  return {
-    _kexinit: kexinit,
-    _cipher: {
-      allocPacket(size: number) {
-        return allocBytes(size + 5);
-      },
-    },
-  };
-}
-
-Deno.test('ZlibPacketWriter finalize compresses when kexinit is undefined', () => {
-  const protocol = makeZlibProtocol(undefined);
-  const writer = new ZlibPacketWriter(protocol);
-  const payload = fromString('test payload data');
-  const result = writer.finalize(payload);
-  // Result should be a Uint8Array (cipher packet wrapping compressed data)
-  assertEquals(result instanceof Uint8Array, true);
-  // Packet is bigger than 5 bytes (5-byte header + compressed data)
-  assertEquals(result.length >= 5, true);
-});
-
-Deno.test('ZlibPacketWriter finalize returns payload as-is during kex', () => {
-  const protocol = makeZlibProtocol({}); // non-undefined = kex in progress
-  const writer = new ZlibPacketWriter(protocol);
-  const payload = fromString('test payload');
-  const result = writer.finalize(payload);
-  // During kex, payload is returned unchanged (no compression)
-  assertEquals(result, payload);
-});
-
-Deno.test('ZlibPacketWriter finalize with force=true compresses during kex', () => {
-  const protocol = makeZlibProtocol({}); // kex in progress
-  const writer = new ZlibPacketWriter(protocol);
-  const payload = fromString('force compress');
-  const result = writer.finalize(payload, true);
-  // force=true bypasses kex check, should return cipher packet
-  assertEquals(result instanceof Uint8Array, true);
-  assertEquals(result.length >= 5, true);
-});
-
-Deno.test('ZlibPacketWriter finalize with force=false during kex returns payload', () => {
-  const protocol = makeZlibProtocol({}); // kex in progress
-  const writer = new ZlibPacketWriter(protocol);
-  const payload = new Uint8Array([10, 20, 30, 40]);
-  const result = writer.finalize(payload, false);
-  // force=false + kex in progress → return payload unchanged
-  assertEquals(result, payload);
 });

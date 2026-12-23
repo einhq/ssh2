@@ -7,7 +7,13 @@
  * @module
  */
 
-import { Channel, type ChannelInfo, MAX_WINDOW, PACKET_SIZE } from './Channel.ts';
+import {
+  Channel,
+  type ChannelInfo,
+  MAX_WINDOW,
+  PACKET_SIZE,
+  type ServerChannel,
+} from './Channel.ts';
 import type { Transport, TransportListener } from './adapters/types.ts';
 import { Protocol, type ProtocolConfig } from './protocol/Protocol.ts';
 import {
@@ -104,6 +110,7 @@ export class ServerAuthContext extends EventEmitter<{ abort: [] }> {
  * Keyboard-interactive authentication context
  */
 export class KeyboardAuthContext extends ServerAuthContext {
+  declare readonly method: 'keyboard-interactive';
   readonly submethods: string;
 
   private _cb?: (responses: string[]) => void;
@@ -113,7 +120,7 @@ export class KeyboardAuthContext extends ServerAuthContext {
     protocol: Protocol,
     username: string,
     service: string,
-    method: string,
+    method: 'keyboard-interactive',
     submethods: string,
     cb: (
       ctx: ServerAuthContext,
@@ -196,6 +203,7 @@ export interface PKInfo {
  * Public key authentication context
  */
 export class PKAuthContext extends ServerAuthContext {
+  declare readonly method: 'publickey';
   readonly key: { algo: string; data: Uint8Array };
   readonly hashAlgo?: string;
   readonly signature?: Uint8Array;
@@ -205,7 +213,7 @@ export class PKAuthContext extends ServerAuthContext {
     protocol: Protocol,
     username: string,
     service: string,
-    method: string,
+    method: 'publickey',
     pkInfo: PKInfo,
     cb: (
       ctx: ServerAuthContext,
@@ -249,6 +257,7 @@ export interface HostbasedInfo extends PKInfo {
  * Hostbased authentication context
  */
 export class HostbasedAuthContext extends ServerAuthContext {
+  declare readonly method: 'hostbased';
   readonly key: { algo: string; data: Uint8Array };
   readonly hashAlgo?: string;
   readonly signature?: Uint8Array;
@@ -260,7 +269,7 @@ export class HostbasedAuthContext extends ServerAuthContext {
     protocol: Protocol,
     username: string,
     service: string,
-    method: string,
+    method: 'hostbased',
     pkInfo: HostbasedInfo,
     cb: (
       ctx: ServerAuthContext,
@@ -284,6 +293,7 @@ export class HostbasedAuthContext extends ServerAuthContext {
  * Password authentication context
  */
 export class PwdAuthContext extends ServerAuthContext {
+  declare readonly method: 'password';
   readonly password: string;
 
   private _changeCb?: (newPassword: string) => void;
@@ -292,7 +302,7 @@ export class PwdAuthContext extends ServerAuthContext {
     protocol: Protocol,
     username: string,
     service: string,
-    method: string,
+    method: 'password',
     password: string,
     cb: (
       ctx: ServerAuthContext,
@@ -326,6 +336,17 @@ export class PwdAuthContext extends ServerAuthContext {
     cb?.(newPassword);
   }
 }
+
+/** The context of a request with the method 'none', which has nothing to check but the username. */
+export type NoneAuthContext = ServerAuthContext & { readonly method: 'none' };
+
+/** The context of any authentication request; its `method` says which. */
+export type AuthenticationContext =
+  | PwdAuthContext
+  | PKAuthContext
+  | KeyboardAuthContext
+  | HostbasedAuthContext
+  | NoneAuthContext;
 
 // ============================================================================
 // Session Class
@@ -371,15 +392,15 @@ export interface SessionEvents {
     info: { name: string },
   ];
   'auth-agent': [accept: (() => void) | undefined, reject: (() => void) | undefined];
-  shell: [accept: () => Channel | undefined, reject: (() => void) | undefined];
+  shell: [accept: () => ServerChannel | undefined, reject: (() => void) | undefined];
   exec: [
-    accept: () => Channel | undefined,
+    accept: () => ServerChannel | undefined,
     reject: (() => void) | undefined,
     info: { command: string },
   ];
-  sftp: [accept: () => Channel | undefined, reject: (() => void) | undefined];
+  sftp: [accept: () => ServerChannel | undefined, reject: (() => void) | undefined];
   subsystem: [
-    accept: () => Channel | undefined,
+    accept: () => ServerChannel | undefined,
     reject: (() => void) | undefined,
     info: { name: string },
   ];
@@ -436,7 +457,7 @@ export interface ConnectionEvents {
   greeting: [string];
   handshake: [unknown];
   rekey: [];
-  authentication: [ServerAuthContext];
+  authentication: [AuthenticationContext];
   ready: [];
   session: [accept: () => Session | undefined, reject: () => void];
   tcpip: [
@@ -499,8 +520,8 @@ export class Connection extends EventEmitter<ConnectionEvents> {
     let exchanges = 0;
     let acceptedAuthSvc = false;
     let bannerSent = false;
-    const pendingAuths: ServerAuthContext[] = [];
-    let authCtx: ServerAuthContext | undefined;
+    const pendingAuths: AuthenticationContext[] = [];
+    let authCtx: AuthenticationContext | undefined;
     const unsentGlobalRequestsReplies: Array<{ type: string | null; buf: Uint8Array | null }> = [];
 
     const onAuthDecide = (
@@ -611,7 +632,7 @@ export class Connection extends EventEmitter<ConnectionEvents> {
         this._protocol.authBanner(config.banner);
       }
 
-      let ctx: ServerAuthContext;
+      let ctx: AuthenticationContext;
       switch (method) {
         case 'keyboard-interactive':
           ctx = new KeyboardAuthContext(
@@ -663,7 +684,13 @@ export class Connection extends EventEmitter<ConnectionEvents> {
           break;
         case 'none':
         default:
-          ctx = new ServerAuthContext(this._protocol, username, service, method, onAuthDecide);
+          ctx = new ServerAuthContext(
+            this._protocol,
+            username,
+            service,
+            method,
+            onAuthDecide,
+          ) as NoneAuthContext;
           break;
       }
 
@@ -1073,7 +1100,7 @@ export class Connection extends EventEmitter<ConnectionEvents> {
           break;
         case 'shell':
           if (session.listenerCount('shell') > 0) {
-            const shellAccept = (): Channel | undefined => {
+            const shellAccept = (): ServerChannel | undefined => {
               if (replied || session._ending || session._channel) return;
               replied = true;
 
@@ -1090,7 +1117,7 @@ export class Connection extends EventEmitter<ConnectionEvents> {
               channel.subtype = session.subtype = type;
               session._channel = channel;
 
-              return channel;
+              return channel as ServerChannel;
             };
 
             session.emit('shell', shellAccept, reject);
@@ -1099,7 +1126,7 @@ export class Connection extends EventEmitter<ConnectionEvents> {
           break;
         case 'exec':
           if (session.listenerCount('exec') > 0) {
-            const execAccept = (): Channel | undefined => {
+            const execAccept = (): ServerChannel | undefined => {
               if (replied || session._ending || session._channel) return;
               replied = true;
 
@@ -1116,7 +1143,7 @@ export class Connection extends EventEmitter<ConnectionEvents> {
               channel.subtype = session.subtype = type;
               session._channel = channel;
 
-              return channel;
+              return channel as ServerChannel;
             };
 
             session.emit('exec', execAccept, reject, { command: data as string });
@@ -1128,7 +1155,7 @@ export class Connection extends EventEmitter<ConnectionEvents> {
             session.listenerCount('subsystem') > 0 ||
             (data === 'sftp' && session.listenerCount('sftp') > 0)
           ) {
-            const subsysAccept = (): Channel | undefined => {
+            const subsysAccept = (): ServerChannel | undefined => {
               if (replied || session._ending || session._channel) return;
               replied = true;
 
@@ -1145,7 +1172,7 @@ export class Connection extends EventEmitter<ConnectionEvents> {
               channel.subtype = session.subtype = `${type}:${data}`;
               session._channel = channel;
 
-              return channel;
+              return channel as ServerChannel;
             };
 
             if (data === 'sftp' && session.listenerCount('sftp') > 0) {

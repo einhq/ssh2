@@ -46,7 +46,7 @@ Development/testing is done against OpenSSH (9.x+).
 
 ## Installation
 
-```ts
+```ts ignore
 import { Client, Server } from 'jsr:@ein/ssh2-ts';
 ```
 
@@ -82,7 +82,9 @@ This fork is a complete rewrite of ssh2 for the Deno ecosystem. The major change
   (using MD5-based EVP_BytesToKey derivation) are not supported. Convert them to the modern OpenSSH
   format with: `ssh-keygen -p -o -f <keyfile>`. Encrypted new-format OpenSSH keys, PPK keys, and all
   unencrypted PEM keys are fully supported.
-- **Strict KEX mode**: Implements RFC 9700 (strict key exchange) for OpenSSH 9.x compatibility.
+- **Strict key exchange**: Implements OpenSSH's strict KEX extension (`kex-strict-c-v00@openssh.com`
+  and `kex-strict-s-v00@openssh.com`, OpenSSH 9.6 and newer), the answer to the Terrapin attack
+  (CVE-2023-48795).
 - **Uint8Array instead of Buffer**: All binary data uses `Uint8Array` instead of Node.js `Buffer`.
 
 ## Client Examples
@@ -93,28 +95,27 @@ This fork is a complete rewrite of ssh2 for the Deno ecosystem. The major change
 import { Client } from 'jsr:@ein/ssh2-ts';
 
 const conn = new Client();
-
-conn.on('ready', async () => {
-  console.log('Client :: ready');
-  const stream = await conn.exec('uptime');
-  stream.on('close', (code: number, signal: string) => {
-    console.log(`Stream :: close :: code: ${code}, signal: ${signal}`);
-    conn.end();
-  });
-  stream.on('data', (data: Uint8Array) => {
-    console.log('STDOUT: ' + new TextDecoder().decode(data));
-  });
-  stream.stderr.on('data', (data: Uint8Array) => {
-    console.log('STDERR: ' + new TextDecoder().decode(data));
-  });
-});
-
 await conn.connect({
   host: '192.168.100.100',
   port: 22,
   username: 'frylock',
   privateKey: await Deno.readTextFile('/path/to/my/key'),
 });
+console.log('Client :: ready');
+
+const stream = await conn.exec('uptime');
+const closed = new Promise<void>((resolve) => stream.once('close', resolve));
+const [stdout, stderr] = await Promise.all([
+  new Response(stream.stdout).text(),
+  new Response(stream.stderr).text(),
+]);
+await closed;
+
+const { code, signal } = stream.exitInfo;
+console.log(`Stream :: close :: code: ${code}, signal: ${signal}`);
+console.log('STDOUT: ' + stdout);
+console.log('STDERR: ' + stderr);
+conn.end();
 ```
 
 ### Start an interactive shell session
@@ -123,26 +124,21 @@ await conn.connect({
 import { Client } from 'jsr:@ein/ssh2-ts';
 
 const conn = new Client();
-
-conn.on('ready', async () => {
-  console.log('Client :: ready');
-  const stream = await conn.shell();
-  stream.on('close', () => {
-    console.log('Stream :: close');
-    conn.end();
-  });
-  stream.on('data', (data: Uint8Array) => {
-    console.log('OUTPUT: ' + new TextDecoder().decode(data));
-  });
-  stream.end(new TextEncoder().encode('ls -l\nexit\n'));
-});
-
 await conn.connect({
   host: '192.168.100.100',
   port: 22,
   username: 'frylock',
   privateKey: await Deno.readTextFile('/path/to/my/key'),
 });
+console.log('Client :: ready');
+
+const stream = await conn.shell();
+stream.write('ls -l\nexit\n');
+for await (const data of stream.stdout.pipeThrough(new TextDecoderStream())) {
+  console.log('OUTPUT: ' + data);
+}
+console.log('Stream :: end');
+conn.end();
 ```
 
 ### Send a raw HTTP request via port forwarding
@@ -151,34 +147,29 @@ await conn.connect({
 import { Client } from 'jsr:@ein/ssh2-ts';
 
 const conn = new Client();
-
-conn.on('ready', async () => {
-  console.log('Client :: ready');
-  const stream = await conn.forwardOut('192.168.100.102', 8000, '127.0.0.1', 80);
-  stream.on('close', () => {
-    console.log('TCP :: CLOSED');
-    conn.end();
-  });
-  stream.on('data', (data: Uint8Array) => {
-    console.log('TCP :: DATA: ' + new TextDecoder().decode(data));
-  });
-  stream.end(new TextEncoder().encode([
-    'HEAD / HTTP/1.1',
-    'User-Agent: ssh2-ts',
-    'Host: 127.0.0.1',
-    'Accept: */*',
-    'Connection: close',
-    '',
-    '',
-  ].join('\r\n')));
-});
-
 await conn.connect({
   host: '192.168.100.100',
   port: 22,
   username: 'frylock',
   password: 'denorules',
 });
+console.log('Client :: ready');
+
+const stream = await conn.forwardOut('192.168.100.102', 8000, '127.0.0.1', 80);
+stream.write([
+  'HEAD / HTTP/1.1',
+  'User-Agent: ssh2-ts',
+  'Host: 127.0.0.1',
+  'Accept: */*',
+  'Connection: close',
+  '',
+  '',
+].join('\r\n'));
+for await (const data of stream.readable.pipeThrough(new TextDecoderStream())) {
+  console.log('TCP :: DATA: ' + data);
+}
+console.log('TCP :: CLOSED');
+conn.end();
 ```
 
 ### Forward remote connections to us
@@ -188,23 +179,16 @@ import { Client } from 'jsr:@ein/ssh2-ts';
 
 const conn = new Client();
 
-conn.on('ready', async () => {
-  console.log('Client :: ready');
-  const port = await conn.forwardIn('127.0.0.1', 8000);
-  console.log(`Listening for connections on server on port ${port}!`);
-});
-
-conn.on('tcp connection', (info, accept, _reject) => {
+conn.on('tcp connection', async (info, accept, _reject) => {
   console.log('TCP :: INCOMING CONNECTION:');
   console.dir(info);
   const channel = accept();
   channel.on('close', () => {
     console.log('TCP :: CLOSED');
   });
-  channel.on('data', (data: Uint8Array) => {
-    console.log('TCP :: DATA: ' + new TextDecoder().decode(data));
-  });
-  channel.end(new TextEncoder().encode([
+  const request = await channel.readable.pipeThrough(new TextDecoderStream()).getReader().read();
+  console.log('TCP :: DATA: ' + request.value);
+  channel.write([
     'HTTP/1.1 404 Not Found',
     'Date: Thu, 15 Nov 2012 02:07:58 GMT',
     'Server: ForwardedConnection',
@@ -212,7 +196,8 @@ conn.on('tcp connection', (info, accept, _reject) => {
     'Connection: close',
     '',
     '',
-  ].join('\r\n')));
+  ].join('\r\n'));
+  channel.end();
 });
 
 await conn.connect({
@@ -221,6 +206,10 @@ await conn.connect({
   username: 'frylock',
   password: 'denorules',
 });
+console.log('Client :: ready');
+
+const port = await conn.forwardIn('127.0.0.1', 8000);
+console.log(`Listening for connections on server on port ${port}!`);
 ```
 
 ### Get a directory listing via SFTP
@@ -229,21 +218,18 @@ await conn.connect({
 import { Client } from 'jsr:@ein/ssh2-ts';
 
 const conn = new Client();
-
-conn.on('ready', async () => {
-  console.log('Client :: ready');
-  const sftp = await conn.sftp();
-  const list = await sftp.readdir('foo');
-  console.dir(list);
-  conn.end();
-});
-
 await conn.connect({
   host: '192.168.100.100',
   port: 22,
   username: 'frylock',
   password: 'denorules',
 });
+console.log('Client :: ready');
+
+const sftp = await conn.sftp();
+const list = await sftp.readdir('foo');
+console.dir(list);
+conn.end();
 ```
 
 ### Connection hopping
@@ -255,32 +241,24 @@ const conn1 = new Client();
 const conn2 = new Client();
 
 // Check uptime on 10.1.1.40 via 192.168.1.1
-conn1.on('ready', async () => {
-  console.log('FIRST :: connection ready');
-  const stream = await conn1.forwardOut('127.0.0.1', 12345, '10.1.1.40', 22);
-  await conn2.connect({
-    sock: stream,
-    username: 'user2',
-    password: 'password2',
-  });
-});
-
-conn2.on('ready', async () => {
-  console.log('SECOND :: connection ready');
-  const stream = await conn2.exec('uptime');
-  stream.on('close', () => {
-    conn1.end(); // close parent (and this) connection
-  });
-  stream.on('data', (data: Uint8Array) => {
-    console.log(new TextDecoder().decode(data));
-  });
-});
-
 await conn1.connect({
   host: '192.168.1.1',
   username: 'user1',
   password: 'password1',
 });
+console.log('FIRST :: connection ready');
+
+await conn2.connect({
+  transport: await conn1.forwardOut('127.0.0.1', 12345, '10.1.1.40', 22),
+  username: 'user2',
+  password: 'password2',
+});
+console.log('SECOND :: connection ready');
+
+const stream = await conn2.exec('uptime');
+console.log(await new Response(stream.stdout).text());
+conn2.end();
+conn1.end();
 ```
 
 ## Server Examples
@@ -294,6 +272,7 @@ import { timingSafeEqual } from 'jsr:@std/crypto/timing-safe-equal';
 const allowedUser = new TextEncoder().encode('foo');
 const allowedPassword = new TextEncoder().encode('bar');
 const allowedPubKey = parseKey(await Deno.readTextFile('foo.pub'));
+if (allowedPubKey instanceof Error) throw allowedPubKey;
 
 function checkValue(input: Uint8Array, allowed: Uint8Array): boolean {
   const autoReject = input.length !== allowed.length;
@@ -309,36 +288,27 @@ const server = new Server({
 }, (client) => {
   console.log('Client connected!');
 
-  client.on('authentication', (ctx) => {
+  client.on('authentication', async (ctx) => {
     const usernameMatch = checkValue(
       new TextEncoder().encode(ctx.username),
       allowedUser,
     );
 
+    let allowed = false;
     switch (ctx.method) {
       case 'password':
-        if (
-          !usernameMatch ||
-          !checkValue(new TextEncoder().encode(ctx.password), allowedPassword)
-        ) {
-          return ctx.reject();
-        }
+        allowed = checkValue(new TextEncoder().encode(ctx.password), allowedPassword);
         break;
       case 'publickey':
-        if (
-          !Array.isArray(allowedPubKey) &&
-          ctx.key.algo === allowedPubKey.type &&
-          checkValue(ctx.key.data, allowedPubKey.getPublicSSH()) &&
-          (!ctx.signature || allowedPubKey.verify(ctx.blob!, ctx.signature, ctx.hashAlgo) === true)
-        ) {
-          break;
-        }
-        return ctx.reject();
-      default:
-        return ctx.reject();
+        // A client first asks whether the key would do, without a signature
+        allowed = ctx.key.algo === allowedPubKey.type &&
+          checkValue(ctx.key.data, allowedPubKey.getPublicSSH()!) &&
+          (!ctx.signature ||
+            await allowedPubKey.verify(ctx.blob!, ctx.signature, ctx.hashAlgo) === true);
+        break;
     }
 
-    if (usernameMatch) ctx.accept();
+    if (usernameMatch && allowed) ctx.accept();
     else ctx.reject();
   });
 
@@ -347,11 +317,13 @@ const server = new Server({
 
     client.on('session', (accept, _reject) => {
       const session = accept();
+      if (!session) return;
       session.once('exec', (accept, _reject, info) => {
         console.log('Client wants to execute: ' + info.command);
         const stream = accept();
-        stream.stderr.write(new TextEncoder().encode('Oh no, the dreaded errors!\n'));
-        stream.write(new TextEncoder().encode('Just kidding about the errors!\n'));
+        if (!stream) return;
+        stream.stderr.write('Oh no, the dreaded errors!\n');
+        stream.write('Just kidding about the errors!\n');
         stream.exit(0);
         stream.end();
       });
@@ -363,15 +335,14 @@ const server = new Server({
   });
 });
 
-server.listen(0, '127.0.0.1', function (this: { address(): { port: number } }) {
-  console.log('Listening on port ' + this.address().port);
-});
+await server.listen(0, '127.0.0.1');
+console.log('Listening on port ' + server.address()!.port);
 ```
 
 ### SFTP-only server
 
 ```ts
-import { OPEN_MODE, Server, STATUS_CODE } from 'jsr:@ein/ssh2-ts';
+import { OPEN_MODE, Server, SFTP, STATUS_CODE } from 'jsr:@ein/ssh2-ts';
 
 const server = new Server({
   hostKeys: [await Deno.readTextFile('host.key')],
@@ -391,11 +362,20 @@ const server = new Server({
 
     client.on('session', (accept, _reject) => {
       const session = accept();
-      session.on('sftp', (accept, _reject) => {
+      if (!session) return;
+      session.on('sftp', async (accept, _reject) => {
         console.log('Client SFTP session');
+        const channel = accept();
+        if (!channel) return;
         const openFiles = new Map<number, boolean>();
         let handleCount = 0;
-        const sftp = accept();
+        const sftp = new SFTP({ protocol: client.protocol }, channel, { server: true });
+
+        // OpenSSH's sftp asks where it is before anything else
+        sftp.on('REALPATH', (reqid, path) => {
+          const filename = path === '.' ? '/' : path;
+          sftp.name(reqid, { filename, longname: filename, attrs: {} });
+        });
 
         sftp.on('OPEN', (reqid, filename, flags, _attrs) => {
           if (filename !== '/tmp/foo.txt' || !(flags & OPEN_MODE.WRITE)) {
@@ -428,14 +408,18 @@ const server = new Server({
           openFiles.delete(fnum);
           sftp.status(reqid, STATUS_CODE.OK);
         });
+
+        // Hand the channel's data to the SFTP server until the client is done
+        for await (const data of channel.readable) sftp.push(data);
+        sftp.push(null);
+        channel.end();
       });
     });
   });
 });
 
-server.listen(0, '127.0.0.1', function (this: { address(): { port: number } }) {
-  console.log('Listening on port ' + this.address().port);
-});
+await server.listen(0, '127.0.0.1');
+console.log('Listening on port ' + server.address()!.port);
 ```
 
 ## Other Examples
@@ -455,6 +439,7 @@ const ecdsaKeys = await generateKeyPair('ecdsa', {
   bits: 256,
   comment: 'deno rules!',
 });
+console.log(ecdsaKeys.public);
 
 // Generate encrypted RSA SSH key
 const rsaKeys = await generateKeyPair('rsa', {
@@ -462,11 +447,12 @@ const rsaKeys = await generateKeyPair('rsa', {
   passphrase: 'foobarbaz',
   cipher: 'aes256-cbc',
 });
+console.log(rsaKeys.private);
 ```
 
 ## API
 
-```ts
+```ts ignore
 import { Client, generateKeyPair, parseKey, Server } from 'jsr:@ein/ssh2-ts';
 ```
 
@@ -491,7 +477,7 @@ import { Client, generateKeyPair, parseKey, Server } from 'jsr:@ein/ssh2-ts';
 - **handshake**(negotiated: object) - Emitted when a handshake has completed (either initial or
   rekey). `negotiated` contains the negotiated algorithms:
 
-  ```ts
+  ```ts ignore
   {
     kex: 'curve25519-sha256',
     srvHostKey: 'ssh-ed25519',
@@ -541,7 +527,7 @@ import { Client, generateKeyPair, parseKey, Server } from 'jsr:@ein/ssh2-ts';
   | `readyTimeout`      | number                                                       | `20000`       | Time (ms) allowed for the TCP connect, handshake and authentication; the error has `level: 'client-timeout'`                                                                          |
   | `keepaliveInterval` | number                                                       | `0`           | Keepalive interval (ms)                                                                                                                                                               |
   | `keepaliveCountMax` | number                                                       | `3`           | Max unanswered keepalives                                                                                                                                                             |
-  | `sock`              | Transport                                                    |               | Existing transport for connection hopping                                                                                                                                             |
+  | `transport`         | Transport                                                    |               | Transport to use instead of a new TCP connection, such as a `forwardOut()` channel                                                                                                    |
   | `strictVendor`      | boolean                                                      | `true`        | Strict server vendor check                                                                                                                                                            |
   | `tryKeyboard`       | boolean                                                      | `false`       | Try keyboard-interactive auth                                                                                                                                                         |
   | `authHandler`       | AuthHandler                                                  |               | Custom authentication handler                                                                                                                                                         |
@@ -559,7 +545,7 @@ import { Client, generateKeyPair, parseKey, Server } from 'jsr:@ein/ssh2-ts';
   | `x11`    | boolean \| number \| X11Options | X11 forwarding        |
 
 - **shell**(options?: ShellOptions): Promise\<Channel\> - Starts an interactive shell session.
-  Options support `window` (pseudo-TTY settings or `false`), `x11`, and `env`.
+  Options support `pty` (pseudo-TTY settings or `false`), `env`, and `agentForward`.
 
 - **sftp**(): Promise\<SFTP\> - Starts an SFTP session.
 
@@ -611,17 +597,19 @@ import { Client, generateKeyPair, parseKey, Server } from 'jsr:@ein/ssh2-ts';
   a `Client` accepts up to 1024 lines of 8192 bytes before the server's identification. A failed
   accept is emitted as `error` and the server goes on accepting.
 
-- **listen**(port: number, host?: string, callback?: function): void - Start listening for
-  connections.
+- **listen**(port: number, hostname?: string): Promise\<void\> - Start listening for connections.
 
-- **close**(callback?: function): void - Stop the server.
+- **address**(): { hostname: string; port: number } | undefined - Where the server listens.
 
-- **injectSocket**(socket: Transport): void - Inject an existing transport as a connection.
+- **close**(): this - Stop the server.
+
+- **injectTransport**(transport: Transport): Promise\<void\> - Serve an existing transport as a
+  connection.
 
 #### Connection events
 
-- **authentication**(ctx: AuthContext) - Client has requested authentication. `ctx` provides
-  `username`, `method`, `accept()`, and `reject()`. Depending on `ctx.method`:
+- **authentication**(ctx: AuthenticationContext) - Client has requested authentication. `ctx`
+  provides `username`, `method`, `accept()`, and `reject()`. Its type narrows on `ctx.method`:
   - `password`: `ctx.password` contains the password.
   - `publickey`: `ctx.key` contains `{ algo, data }`, plus `ctx.signature`, `ctx.blob`,
     `ctx.hashAlgo`.
@@ -634,10 +622,11 @@ import { Client, generateKeyPair, parseKey, Server } from 'jsr:@ein/ssh2-ts';
 
 - **error**(err: Error) - An error occurred.
 
-- **session**(accept: () => Session, reject: () => void) - Client has requested a new session.
+- **session**(accept: () => Session | undefined, reject: () => void) - Client has requested a new
+  session. Here and below, `accept()` gives `undefined` when the request is answered already.
 
-- **tcpip**(accept: () => Channel, reject: () => void, info: object) - Client requested an outbound
-  TCP connection. `info` contains `destIP`, `destPort`, `srcIP`, `srcPort`.
+- **tcpip**(accept: () => Channel | undefined, reject: () => void, info: object) - Client requested
+  an outbound TCP connection. `info` contains `destIP`, `destPort`, `srcIP`, `srcPort`.
 
 - **request**(accept: function, reject: function, name: string, info: object) - Client sent a global
   request.
@@ -667,21 +656,22 @@ import { Client, generateKeyPair, parseKey, Server } from 'jsr:@ein/ssh2-ts';
 
 - **shell**(accept, reject) - Client wants an interactive shell.
 
-- **sftp**(accept, reject) - Client wants an SFTP session. The SFTP server built on its channel
-  emits one event per request (`OPEN`, `READ`, `WRITE`, …). A `WRITE`'s `data` belongs to the
-  listener: ssh2-ts never reuses that buffer, so it can be kept until the bytes are written, without
-  a copy. When `data` fills its `ArrayBuffer` (`byteOffset` 0, `byteLength` the buffer's), as it
-  does for a `WRITE` that spanned channel packets, the buffer holds nothing else and is the
-  listener's too, to transfer to a worker, say. Responses the client's window has not let out yet
-  are held: `sftp.bufferedAmount` is their bytes, and `drain` is emitted when they have all gone
-  out. A server that reads data for a `READ` only while `bufferedAmount` is small, and stops taking
-  the channel's data while many requests wait, holds little for a client that does not read; past
+- **sftp**(accept, reject) - Client wants an SFTP session. `accept()` gives its channel; the
+  [SFTP-only server](#sftp-only-server) example builds the SFTP server on it. That server emits one
+  event per request (`OPEN`, `READ`, `WRITE`, …). A `WRITE`'s `data` belongs to the listener:
+  ssh2-ts never reuses that buffer, so it can be kept until the bytes are written, without a copy.
+  When `data` fills its `ArrayBuffer` (`byteOffset` 0, `byteLength` the buffer's), as it does for a
+  `WRITE` that spanned channel packets, the buffer holds nothing else and is the listener's too, to
+  transfer to a worker, say. Responses the client's window has not let out yet are held:
+  `sftp.bufferedAmount` is their bytes, and `drain` is emitted when they have all gone out. A server
+  that reads data for a `READ` only while `bufferedAmount` is small, and stops taking the channel's
+  data while many requests wait, holds little for a client that does not read; past
   `MAX_SERVER_BUFFERED` (64 MiB) held, the session is closed with an `error`.
 
 - **pty**(accept, reject, info) - Client wants a pseudo-TTY. `info` contains `term`, `cols`, `rows`,
   `width`, `height`, `modes`.
 
-- **env**(accept, reject, info: { key: string; value: string }) - Client wants to set an environment
+- **env**(accept, reject, info: { key: string; val: string }) - Client wants to set an environment
   variable.
 
 - **window-change**(accept, reject, info) - Client reports window dimension change.
@@ -701,9 +691,11 @@ Channel is a duplex stream used by both clients and servers.
 - The window a channel advertises is refilled as its readable side is read, so a reader that stops
   stops the remote. A remote that sends past the window is disconnected.
 
-- **allowHalfOpen**: boolean - When `true` (default), calling `end()` only sends EOF; the remote
-  side can still send data.
-
+- **readable** and **writable** - The channel as Web Streams. **write**() and **end**() below are
+  for use without taking a writer.
+- **allowHalfOpen**: boolean - When `true` (default), closing a client channel's `writable` only
+  sends EOF; the remote side can still send data.
+- **closed**: boolean - Whether the channel is closed, or its close has been sent.
 - **close** event - Emitted when the channel is fully closed on both sides.
 - **write**(data: Uint8Array | string): Promise\<void\> - Queue data for the remote. It goes out as
   the remote's window allows, after everything queued before it, and nothing is dropped while the
@@ -715,10 +707,11 @@ Channel is a duplex stream used by both clients and servers.
 
 Client-specific (for exec/shell):
 
-- The readable side represents stdout, the writable side represents stdin.
-- **stderr** property contains a readable stream for stderr output.
-- **exit** event - Emitted when the process finishes: `(code: number)` for normal exit, or
-  `(null, signalName, didCoreDump, description)` for signal exit.
+- **stdout** and **stdin** are other names for `readable` and `writable`.
+- **stderr**: ReadableStream\<Uint8Array\> - The command's stderr output.
+- **exit-status** event - The process finished: `(code: number)`.
+- **exit-signal** event - A signal ended it: `(signalName, didCoreDump, description)`.
+- **exitInfo** - The same, as `{ code, signal, dump, desc }`, complete once `close` is emitted.
 - **accepted**: Promise\<boolean\> - Settles with the server's answer to the exec/shell request.
   `exec()`/`shell()` resolve before that answer so no early output is missed; a refused request
   settles `false` and closes the channel.
@@ -727,15 +720,15 @@ Client-specific (for exec/shell):
 
 Server-specific (for exec/shell):
 
-- **exit**(exitCode: number) or **exit**(signalName, coreDumped?, errorMsg?) - Send exit status to
-  the client.
+- **exit**(exitCode: number) or **exit**(signalName: string) - Send exit status to the client.
+  **sendExit**(signalName, coreDumped?, errorMsg?) says more about a signal.
 - **stderr** property has a `write(data): Promise<void>` that queues like the channel's own.
 
 ### Pseudo-TTY settings
 
 | Property | Type   | Default   | Description       |
 | -------- | ------ | --------- | ----------------- |
-| `term`   | string | `'vt100'` | Terminal type     |
+| `term`   | string | `'xterm'` | Terminal type     |
 | `cols`   | number | `80`      | Number of columns |
 | `rows`   | number | `24`      | Number of rows    |
 | `width`  | number | `640`     | Width in pixels   |
@@ -745,16 +738,17 @@ Server-specific (for exec/shell):
 ### Utilities
 
 - **parseKey**(keyData: string | Uint8Array, passphrase?: string) - Parses a private/public key in
-  OpenSSH, RFC4716, or PPK format. Returns a `ParsedKey` object (or array for modern OpenSSH keys)
-  with methods:
+  OpenSSH, RFC4716, or PPK format. Returns a `ParsedKey`, or an `Error` when it cannot be parsed;
+  with a passphrase, a Promise of either. A `ParsedKey` has:
   - `type` - Key type string (e.g. `'ssh-ed25519'`)
   - `comment` - Key comment
   - `isPrivateKey()` - Whether this is a private key
   - `getPublicSSH()` - SSH-format public key as Uint8Array
   - `getPublicPEM()` - PEM-format public key as string
   - `getPrivatePEM()` - PEM-format private key as string
-  - `sign(data)` - Sign data, returns signature Uint8Array
-  - `verify(data, signature)` - Verify a signature
+  - `sign(data, algo?)` - Sign data, returns a Promise of the signature as Uint8Array, or an `Error`
+  - `verify(data, signature, algo?)` - Verify a signature, returns a Promise of a boolean, or an
+    `Error`
   - `equals(otherKey)` - Compare keys
 
 - **generateKeyPair**(keyType: string, options?: KeyGenOptions): Promise\<KeyPair\> - Generate an
@@ -774,8 +768,8 @@ Server-specific (for exec/shell):
 
 - **OpenSSHAgent**(socketPath: string) - Communicates with an OpenSSH agent via UNIX socket.
 
-- **BaseAgent** - Base class for creating custom agents. Implement `getIdentities(callback)` and
-  `sign(pubKey, data, options, callback)`.
+- **BaseAgent** - Base class for creating custom agents. Implement `getIdentities()` and
+  `sign(pubKey, data, options)`, which return Promises.
 
 - **AgentProtocol**(isClient: boolean) - Duplex stream for OpenSSH agent protocol communication.
 

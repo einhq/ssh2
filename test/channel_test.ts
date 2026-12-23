@@ -398,6 +398,17 @@ Deno.test('Channel: destroy is an alias for close', () => {
   assertEquals(client.calls.some((c) => c.method === 'channelClose'), true);
 });
 
+Deno.test('Channel: closed from when its close is sent', () => {
+  const chan = new Channel(createMockClient(), makeInfo());
+  assertEquals(chan.closed, false);
+  chan.eof();
+  assertEquals(chan.closed, false);
+  chan.close();
+  assertEquals(chan.closed, true);
+  chan.handleClose();
+  assertEquals(chan.closed, true);
+});
+
 Deno.test('Channel: end calls eof and close', () => {
   const client = createMockClient();
   const chan = new Channel(client, makeInfo());

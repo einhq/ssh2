@@ -36,7 +36,9 @@ export type {
   ChannelOptions,
   ChannelProtocol,
   ChannelState,
+  ClientChannel,
   ExitInfo,
+  ServerChannel,
   StderrWritable,
 } from './src/Channel.ts';
 

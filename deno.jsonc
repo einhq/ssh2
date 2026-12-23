@@ -1,6 +1,6 @@
 {
   "name": "@ein/ssh2-ts",
-  "version": "1.5.0",
+  "version": "1.6.0",
   "exports": "./mod.ts",
   "description": "ssh2-ts - Fork of ssh2, ssh, sftp",
   "repository": "https://github.com/einhq/ssh2",
@@ -33,7 +33,7 @@
     "coverage:report": "deno coverage coverage/ --include='src/'",
     "coverage:lcov": "deno coverage coverage/ --lcov --output=coverage.lcov",
     "coverage:html": "deno coverage coverage/ --lcov --output=coverage.lcov && genhtml coverage.lcov -o coverage_html",
-    "check": "deno check mod.ts",
+    "check": "deno check mod.ts && deno check --doc-only README.md",
     "build:wasm": "deno run --allow-read=src/crypto --allow-write=src/crypto scripts/build-wasm.ts",
     "lint": "deno lint",
     "fmt": "deno fmt"

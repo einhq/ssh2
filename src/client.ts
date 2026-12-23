@@ -7,7 +7,14 @@
 
 import type { Transport } from './adapters/types.ts';
 import { type Agent, AgentContext, createAgent, isAgent } from './agent.ts';
-import { Channel, type ChannelInfo, MAX_WINDOW, PACKET_SIZE, WINDOW_THRESHOLD } from './Channel.ts';
+import {
+  Channel,
+  type ChannelInfo,
+  type ClientChannel,
+  MAX_WINDOW,
+  PACKET_SIZE,
+  WINDOW_THRESHOLD,
+} from './Channel.ts';
 import { notifyWindowAdjust } from './channel-window.ts';
 import { hash } from './crypto/mod.ts';
 import {
@@ -543,7 +550,7 @@ export class Client extends EventEmitter<ClientEvents> {
     };
 
     return {
-      // Always include kex-strict-c-v00@openssh.com for strict KEX mode (RFC 9700)
+      // Always include kex-strict-c-v00@openssh.com for strict KEX, OpenSSH's extension
       kex:
         (config?.kex ? generateAlgorithmList(config.kex, DEFAULT_KEX, SUPPORTED_KEX) : DEFAULT_KEX)
           .concat(['ext-info-c', 'kex-strict-c-v00@openssh.com']),
@@ -1388,7 +1395,7 @@ export class Client extends EventEmitter<ClientEvents> {
   /**
    * Execute a command on the server
    */
-  exec(command: string, options?: ExecOptions): Promise<Channel> {
+  exec(command: string, options?: ExecOptions): Promise<ClientChannel> {
     return new Promise((resolve, reject) => {
       this._openChannel('session', (err, channel) => {
         if (err) return reject(err);
@@ -1430,7 +1437,7 @@ export class Client extends EventEmitter<ClientEvents> {
           if (!ok) channel.close();
           return ok;
         });
-        resolve(channel);
+        resolve(channel as ClientChannel);
       });
     });
   }
@@ -1438,7 +1445,7 @@ export class Client extends EventEmitter<ClientEvents> {
   /**
    * Start an interactive shell
    */
-  shell(options?: ShellOptions): Promise<Channel> {
+  shell(options?: ShellOptions): Promise<ClientChannel> {
     return new Promise((resolve, reject) => {
       this._openChannel('session', (err, channel) => {
         if (err) return reject(err);
@@ -1482,7 +1489,7 @@ export class Client extends EventEmitter<ClientEvents> {
           if (!ok) channel.close();
           return ok;
         });
-        resolve(channel);
+        resolve(channel as ClientChannel);
       });
     });
   }

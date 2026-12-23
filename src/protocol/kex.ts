@@ -563,7 +563,7 @@ export class KexHandler {
       return algorithms;
     }
 
-    // Check for strict KEX extension (RFC 9700)
+    // Check for OpenSSH's strict KEX extension
     // Server looks for kex-strict-c-v00@openssh.com in client's list
     // Client looks for kex-strict-s-v00@openssh.com in server's list
     const strictExtension = this._isServer

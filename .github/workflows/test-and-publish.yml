@@ -35,6 +35,9 @@ jobs:
       # you want to use a custom linter configuration you can add a configuration file with --config <myconfig>
       - run: deno lint
 
+      # Type-check the examples in the README.
+      - run: deno check --doc-only README.md
+
       # Run all test files in the repository. Uses broad permissions because the
       # integration tests need network, filesystem, subprocess, and env access.
       - run: deno task test

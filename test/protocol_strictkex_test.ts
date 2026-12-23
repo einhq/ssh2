@@ -1,5 +1,5 @@
 /**
- * Strict KEX (RFC 9700 / Terrapin, CVE-2023-48795) message-filtering tests.
+ * Strict KEX (OpenSSH's answer to Terrapin, CVE-2023-48795) message-filtering tests.
  *
  * During the initial key exchange (before the first NEWKEYS), a peer that
  * negotiated strict KEX must not accept any non-KEX transport message. These

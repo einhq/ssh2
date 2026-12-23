@@ -185,7 +185,7 @@ export class Protocol extends EventEmitter implements FatalErrorProtocol, Handle
   private _offer: KexAlgorithms;
   private _kexinit: Uint8Array | undefined;
   _kex: { sessionID: Uint8Array } = { sessionID: new Uint8Array(0) };
-  private _strictKex = false; // RFC 9700 strict KEX mode
+  private _strictKex = false; // OpenSSH's strict KEX extension is in use
   private _firstKexComplete = false; // set once the first NEWKEYS is processed
   private _peerExtInfo = false; // peer offered ext-info-c/-s in its first KEXINIT (RFC 8308)
   private _extInfoSent = false;
@@ -595,7 +595,7 @@ export class Protocol extends EventEmitter implements FatalErrorProtocol, Handle
       return;
     }
 
-    // Strict KEX (RFC 9700 / Terrapin, CVE-2023-48795): during the initial key
+    // Strict KEX (OpenSSH's answer to Terrapin, CVE-2023-48795): during the initial key
     // exchange (before the first NEWKEYS) only KEX messages (20-49) are allowed.
     // Any other transport message here (IGNORE/DEBUG/UNIMPLEMENTED/EXT_INFO/...)
     // is an injection attempt and must abort the connection. Combined with the
@@ -667,7 +667,7 @@ export class Protocol extends EventEmitter implements FatalErrorProtocol, Handle
       this._peerExtInfo = true;
     }
 
-    // Track strict KEX mode (RFC 9700)
+    // Track strict KEX mode
     if (result.strictKex) {
       this._strictKex = true;
       this._debug?.('Strict KEX mode enabled');
@@ -1531,7 +1531,7 @@ export class Protocol extends EventEmitter implements FatalErrorProtocol, Handle
     this._cipher?.free();
 
     // Create new cipher
-    // In strict KEX mode (RFC 9700), sequence numbers reset to 0 after NEWKEYS
+    // In strict KEX mode, sequence numbers reset to 0 after NEWKEYS
     const seqno = this._strictKex ? 0 : ((this._cipher as CipherType).outSeqno ?? 0);
     this._debug?.(`New outbound seqno: ${seqno} (strictKex=${this._strictKex})`);
     this._cipher = createCipher({
@@ -1583,7 +1583,7 @@ export class Protocol extends EventEmitter implements FatalErrorProtocol, Handle
     this._debug?.(`Switching inbound decipher to ${cipherName}`);
 
     // Free old decipher
-    // In strict KEX mode (RFC 9700), sequence numbers reset to 0 after NEWKEYS
+    // In strict KEX mode, sequence numbers reset to 0 after NEWKEYS
     const seqno = this._strictKex ? 0 : (this._decipher?.inSeqno ?? 0);
     this._debug?.(`New inbound seqno: ${seqno} (strictKex=${this._strictKex})`);
     this._decipher?.free();

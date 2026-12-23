@@ -320,6 +320,11 @@ export class Channel extends EventEmitter<ChannelEvents> {
     return this._writable;
   }
 
+  /** Whether the channel is closed, or its close has been sent */
+  get closed(): boolean {
+    return this.outgoing.state === 'closing' || this.outgoing.state === 'closed';
+  }
+
   /** Get stderr stream */
   get stderr(): ReadableStream<Uint8Array> | WritableStream<Uint8Array> | StderrWritable {
     // For server-side, return the wrapper with write() method
@@ -697,6 +702,16 @@ export class Channel extends EventEmitter<ChannelEvents> {
       cb();
     }
   }
+}
+
+/** A channel a client runs a command or a shell on: its stderr is read. */
+export interface ClientChannel extends Channel {
+  readonly stderr: ReadableStream<Uint8Array>;
+}
+
+/** A channel a server answers a session's request on: its stderr is written. */
+export interface ServerChannel extends Channel {
+  readonly stderr: StderrWritable;
 }
 
 /**
