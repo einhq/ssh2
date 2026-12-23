@@ -490,3 +490,45 @@ Deno.test('ChaChaPolyDecipher leaves no native cipher context behind', async () 
   for (const record of records) await d.decrypt(record, 0, record.length);
   assertEquals(ciphers(), before);
 });
+
+Deno.test({
+  name: 'the worker threads answer without permissions and let the process end once idle',
+  // The child is killed if it outlives the timeout, which is well below the pool's idle time.
+  async fn() {
+    const script = `
+      import { ChaChaPolyCipher } from '${new URL('../src/crypto/chacha20.ts', import.meta.url)}';
+      import { CIPHER_INFO } from '${new URL('../src/protocol/constants.ts', import.meta.url)}';
+      const cipher = new ChaChaPolyCipher({
+        outbound: {
+          seqno: 0,
+          onWrite: (data) => console.log(data.length),
+          cipherInfo: CIPHER_INFO['chacha20-poly1305@openssh.com'],
+          cipherKey: new Uint8Array(64),
+          cipherIV: new Uint8Array(0),
+        },
+      });
+      // The second goes to a worker that was idle.
+      for (let i = 0; i < 2; i++) {
+        await cipher.encrypt(cipher.allocPacket(32768));
+        await new Promise((resolve) => setTimeout(resolve, 50));
+      }
+    `;
+    const child = new Deno.Command(Deno.execPath(), {
+      args: ['run', '--no-prompt', '--ext=ts', '-'],
+      stdin: 'piped',
+      stdout: 'piped',
+      stderr: 'piped',
+      signal: AbortSignal.timeout(15_000),
+    }).spawn();
+    const writer = child.stdin.getWriter();
+    await writer.write(new TextEncoder().encode(script));
+    await writer.close();
+    const { code, stdout, stderr } = await child.output();
+    assertEquals(
+      new TextDecoder().decode(stdout),
+      '32796\n32796\n',
+      new TextDecoder().decode(stderr),
+    );
+    assertEquals(code, 0);
+  },
+});

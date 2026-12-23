@@ -2067,43 +2067,33 @@ export class Protocol extends EventEmitter implements FatalErrorProtocol, Handle
   }
 
   /**
-   * Send password auth request
+   * Send password auth request; with `newPassword`, one that changes the password
+   * (RFC 4252 8)
    */
-  authPassword(username: string, password: string): void {
-    const userBytes = fromString(username);
-    const serviceBytes = fromString('ssh-connection');
-    const methodBytes = fromString('password');
-    const passBytes = fromString(password);
+  authPassword(username: string, password: string, newPassword?: string): void {
+    const change = newPassword !== undefined;
+    const fields = [username, 'ssh-connection', 'password'].map((s) => fromString(s));
+    const passwords = (change ? [password, newPassword] : [password]).map((s) => fromString(s));
+    const size = (strings: Uint8Array[]) => strings.reduce((sum, s) => sum + 4 + s.length, 0);
 
-    const payload = allocBytes(
-      1 + 4 + userBytes.length + 4 + serviceBytes.length + 4 + methodBytes.length + 1 + 4 +
-        passBytes.length,
-    );
+    const payload = allocBytes(1 + size(fields) + 1 + size(passwords));
     let offset = 0;
+    const writeStrings = (strings: Uint8Array[]) => {
+      for (const bytes of strings) {
+        writeUInt32BE(payload, bytes.length, offset);
+        offset += 4;
+        payload.set(bytes, offset);
+        offset += bytes.length;
+      }
+    };
     payload[offset++] = MESSAGE.USERAUTH_REQUEST;
+    writeStrings(fields);
+    payload[offset++] = change ? 1 : 0;
+    writeStrings(passwords);
 
-    writeUInt32BE(payload, userBytes.length, offset);
-    offset += 4;
-    payload.set(userBytes, offset);
-    offset += userBytes.length;
+    this._authsQueue.push('password');
 
-    writeUInt32BE(payload, serviceBytes.length, offset);
-    offset += 4;
-    payload.set(serviceBytes, offset);
-    offset += serviceBytes.length;
-
-    writeUInt32BE(payload, methodBytes.length, offset);
-    offset += 4;
-    payload.set(methodBytes, offset);
-    offset += methodBytes.length;
-
-    payload[offset++] = 0; // FALSE - not changing password
-
-    writeUInt32BE(payload, passBytes.length, offset);
-    offset += 4;
-    payload.set(passBytes, offset);
-
-    this._debug?.(`Outbound: Sending USERAUTH_REQUEST (password)`);
+    this._debug?.(`Outbound: Sending USERAUTH_REQUEST (password${change ? ' change' : ''})`);
     this._sendPacket(payload);
   }
 
@@ -2775,6 +2765,9 @@ export class Protocol extends EventEmitter implements FatalErrorProtocol, Handle
     offset += 4;
     payload.set(keyData, offset);
 
+    // This answers the query; the signed request is one of its own
+    this._authsQueue.shift();
+
     this._debug?.(`Outbound: Sending USERAUTH_PK_OK (${keyAlgo})`);
     this._sendPacket(payload);
   }
@@ -2794,6 +2787,9 @@ export class Protocol extends EventEmitter implements FatalErrorProtocol, Handle
     payload.set(promptBytes, offset);
     offset += promptBytes.length;
     writeUInt32BE(payload, langBytes.length, offset);
+
+    // This answers the request; the one with the new password is one of its own
+    this._authsQueue.shift();
 
     this._debug?.('Outbound: Sending USERAUTH_PASSWD_CHANGEREQ');
     this._sendPacket(payload);

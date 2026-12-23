@@ -900,3 +900,59 @@ Deno.test({
   sanitizeResources: false,
   sanitizeOps: false,
 });
+
+Deno.test('OpenSSH: ssh answers a password change request with a new password', async () => {
+  const hostKey = await generateTestHostKeyEd25519();
+  const server = new Server({ hostKeys: [hostKey.parsedKey] });
+  const seen: string[] = [];
+  server.on('connection', (conn: Connection) => {
+    conn.on('error', () => {});
+    conn.on('authentication', (ctx) => {
+      if (ctx.method !== 'password') return ctx.reject(['password']);
+      seen.push(ctx.password);
+      ctx.requestChange('Password expired', (newPassword) => {
+        seen.push(newPassword);
+        ctx.accept();
+      });
+    });
+    conn.on('session', (accept) => {
+      accept()!.on('exec', (acceptExec) => {
+        const channel = acceptExec()!;
+        channel.write('changed\n');
+        channel.exit(0);
+        channel.end();
+      });
+    });
+  });
+  await server.listen(0, '127.0.0.1');
+
+  // ssh asks this program instead of a terminal, with its prompt as the argument
+  const askpass = await Deno.makeTempFile({ prefix: 'ssh2-askpass-' });
+  await Deno.writeTextFile(
+    askpass,
+    '#!/bin/sh\ncase "$1" in *new\\ password*) echo new-secret;; *) echo old-secret;; esac\n',
+  );
+  await Deno.chmod(askpass, 0o700);
+  try {
+    const { stdout } = await new Deno.Command('ssh', {
+      args: [
+        ...['-F', 'none'],
+        ...['-o', 'StrictHostKeyChecking=no'],
+        ...['-o', 'UserKnownHostsFile=/dev/null'],
+        ...['-o', 'PreferredAuthentications=password'],
+        ...['-o', 'ConnectTimeout=10'],
+        ...['-p', String(server.address()!.port)],
+        'testuser@127.0.0.1',
+        'true',
+      ],
+      env: { SSH_ASKPASS: askpass, SSH_ASKPASS_REQUIRE: 'force' },
+      stdin: 'null',
+      signal: AbortSignal.timeout(30_000),
+    }).output();
+    assertEquals(new TextDecoder().decode(stdout), 'changed\n');
+    assertEquals(seen, ['old-secret', 'new-secret']);
+  } finally {
+    await Deno.remove(askpass);
+    await server.close();
+  }
+});

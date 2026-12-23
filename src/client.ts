@@ -236,8 +236,6 @@ export interface ExecOptions {
   env?: Record<string, string>;
   /** Pseudo-TTY settings */
   pty?: PtyOptions | boolean;
-  /** X11 forwarding settings */
-  x11?: X11Options | boolean;
   /** Agent forwarding */
   agentForward?: boolean;
 }
@@ -255,16 +253,6 @@ export interface PtyOptions {
 }
 
 /**
- * X11 forwarding options
- */
-export interface X11Options {
-  single?: boolean;
-  screen?: number;
-  protocol?: string;
-  cookie?: string | Uint8Array;
-}
-
-/**
  * Shell options
  */
 export interface ShellOptions {
@@ -272,8 +260,6 @@ export interface ShellOptions {
   env?: Record<string, string>;
   /** Pseudo-TTY settings */
   pty?: PtyOptions | boolean;
-  /** X11 forwarding settings */
-  x11?: X11Options | boolean;
   /** Agent forwarding */
   agentForward?: boolean;
 }
@@ -292,18 +278,21 @@ export interface ForwardOptions {
  * Client events
  */
 export interface ClientEvents {
-  connect: [];
   ready: [];
   error: [Error];
   end: [];
   close: [];
-  timeout: [];
   banner: [string];
   greeting: [string];
   handshake: [NegotiatedAlgorithms];
   rekey: [];
-  hostkeys: [ParsedKey[]];
-  'change password': [string, (newPassword: string) => void];
+  /**
+   * The server wants a new password before it lets the user in: the prompt it sent, and
+   * a function to answer with the new one, or with `false` to go on without password auth.
+   * The ready timeout does not run until it is answered. Without a listener the client goes
+   * on to its next auth method.
+   */
+  'change password': [string, (newPassword: string | false) => void];
   'keyboard-interactive': [
     string,
     string,
@@ -313,7 +302,6 @@ export interface ClientEvents {
   ];
   'tcp connection': [unknown, () => Channel, () => void];
   'unix connection': [unknown, () => Channel, () => void];
-  x11: [unknown, () => Channel, () => void];
 }
 
 /**
@@ -327,7 +315,6 @@ export class Client extends EventEmitter<ClientEvents> {
   private _chanMgr: ChannelManager;
   private _callbacks: Array<(err: Error | boolean, data?: Uint8Array) => void> = [];
   private _forwarding: Map<string, boolean> = new Map();
-  private _acceptX11 = 0;
   private _readyTimeout?: ReturnType<typeof setTimeout>;
   private _keepaliveTimer?: ReturnType<typeof setInterval>;
   private _keepaliveCount = 0;
@@ -341,6 +328,8 @@ export class Client extends EventEmitter<ClientEvents> {
   private _authCurrent?: AuthMethod;
   private _authAllowed: string[] = [];
   private _passwordAttempt = 0;
+  /** The password last sent, which a password change repeats */
+  private _passwordSent = '';
   /** Signature algorithms the server accepts for user auth (RFC 8308 server-sig-algs) */
   private _serverSigAlgs?: string[];
   /** Signature algorithm of the outstanding publickey query */
@@ -526,7 +515,8 @@ export class Client extends EventEmitter<ClientEvents> {
     try {
       return await fn();
     } finally {
-      if (this._protocol && this._config.readyTimeout > 0 && this._readyDeadline > 0) {
+      const open = this._protocol && !this._transport?.closed;
+      if (open && this._config.readyTimeout > 0 && this._readyDeadline > 0) {
         this._readyDeadline = Date.now() + Math.max(deadlineLeft, 0);
         this._armReadyTimeout();
       }
@@ -711,6 +701,10 @@ export class Client extends EventEmitter<ClientEvents> {
       }
     };
 
+    handlers.USERAUTH_PASSWD_CHANGEREQ = (_p, prompt) => {
+      this._changePassword(prompt);
+    };
+
     handlers.USERAUTH_INFO_REQUEST = (_p, name, instructions, prompts) => {
       // Server is requesting keyboard-interactive input
       const finish = (responses: string[]) => {
@@ -876,12 +870,14 @@ export class Client extends EventEmitter<ClientEvents> {
         }
       }
     } catch (err) {
-      if (!this._transport?.closed) {
+      // Closing the transport on this side fails the read under way: an end, not an error
+      if (!transport.closed) {
         this.emit('error', err as Error);
       }
     } finally {
       // Nothing more can be read, so the socket is closed whichever side ended it
       transport.close();
+      this._clearTimers();
       this._cleanup(new Error('Connection lost'));
       this.emit('end');
       this.emit('close');
@@ -1054,6 +1050,7 @@ export class Client extends EventEmitter<ClientEvents> {
     this._passwordAttempt++;
 
     if (typeof password === 'string') {
+      this._passwordSent = password;
       this._protocol?.authPassword(this._config.username, password);
       return;
     }
@@ -1076,7 +1073,32 @@ export class Client extends EventEmitter<ClientEvents> {
       this._tryNextAuth();
       return;
     }
+    this._passwordSent = value;
     this._protocol.authPassword(this._config.username, value);
+  }
+
+  /**
+   * Answer the server's demand for a new password with the one a 'change password'
+   * listener gives, or go on to the next auth method when none does
+   */
+  private async _changePassword(prompt: string) {
+    let value: string | false = false;
+    if (this.listenerCount('change password') > 0) {
+      value = await this._whilePaused(() =>
+        new Promise<string | false>((resolve) => this.emit('change password', prompt, resolve))
+      );
+    } else {
+      this._config.debug?.(
+        "The server wants a new password, and nothing listens for 'change password'",
+      );
+    }
+    if (!this._protocol) return;
+
+    if (value === false) {
+      this._tryNextAuth();
+      return;
+    }
+    this._protocol.authPassword(this._config.username, this._passwordSent, value);
   }
 
   /**
@@ -1140,9 +1162,6 @@ export class Client extends EventEmitter<ClientEvents> {
       case 'forwarded-streamlocal@openssh.com':
         this._handleForwardedUnix(info);
         break;
-      case 'x11':
-        this._handleX11(info);
-        break;
       default:
         // Reject unknown channel types
         this._protocol?.channelOpenFail(
@@ -1196,38 +1215,6 @@ export class Client extends EventEmitter<ClientEvents> {
     };
 
     this.emit('unix connection', info.data, accept, reject);
-  }
-
-  /**
-   * Handle X11 connection
-   */
-  private _handleX11(info: {
-    sender: number;
-    window: number;
-    packetSize: number;
-    data?: unknown;
-  }) {
-    if (this._acceptX11 === 0) {
-      this._protocol?.channelOpenFail(
-        info.sender,
-        CHANNEL_OPEN_FAILURE.ADMINISTRATIVELY_PROHIBITED,
-        'X11 forwarding not enabled',
-        '',
-      );
-      return;
-    }
-
-    const accept = () => this._acceptChannel(info);
-    const reject = () => {
-      this._protocol?.channelOpenFail(
-        info.sender,
-        CHANNEL_OPEN_FAILURE.ADMINISTRATIVELY_PROHIBITED,
-        'X11 connection rejected',
-        '',
-      );
-    };
-
-    this.emit('x11', info.data, accept, reject);
   }
 
   /**

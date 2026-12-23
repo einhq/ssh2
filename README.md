@@ -460,10 +460,12 @@ import { Client, generateKeyPair, parseKey, Server } from 'jsr:@ein/ssh2-ts';
 
 #### Client events
 
-- **banner**(message: string, language: string) - A notice was sent by the server upon connection.
+- **banner**(message: string) - A notice was sent by the server upon connection.
 
-- **change password**(prompt: string, done: (password: string) => void) - The server has requested
-  that the user's password be changed.
+- **change password**(prompt: string, done: (password: string | false) => void) - The server took
+  the password but wants a new one before it lets the user in. `done` sends the new one, or with
+  `false` goes on to the next auth method, as the client does when nothing listens. It is emitted
+  again when the server refuses the new password, and the ready timeout waits for the answer.
 
 - **close**() - The socket was closed.
 
@@ -486,8 +488,6 @@ import { Client, generateKeyPair, parseKey, Server } from 'jsr:@ein/ssh2-ts';
   }
   ```
 
-- **hostkeys**(keys: ParsedKey[]) - Emitted when the server announces its available host keys.
-
 - **keyboard-interactive**(name: string, instructions: string, instructionsLang: string, prompts:
   Array<{ prompt: string; echo: boolean }>, finish: (answers: string[]) => void) - The server is
   asking for keyboard-interactive authentication replies.
@@ -502,9 +502,6 @@ import { Client, generateKeyPair, parseKey, Server } from 'jsr:@ein/ssh2-ts';
 
 - **unix connection**(details: object, accept: () => Channel, reject: () => void) - An incoming
   forwarded UNIX socket connection. `details` contains `socketPath`.
-
-- **x11**(details: object, accept: () => Channel, reject: () => void) - An incoming X11 connection.
-  `details` contains `srcIP`, `srcPort`.
 
 #### Client methods
 
@@ -538,11 +535,10 @@ import { Client, generateKeyPair, parseKey, Server } from 'jsr:@ein/ssh2-ts';
 - **exec**(command: string, options?: ExecOptions): Promise\<Channel\> - Executes a command on the
   server. Options:
 
-  | Property | Type                            | Description           |
-  | -------- | ------------------------------- | --------------------- |
-  | `env`    | object                          | Environment variables |
-  | `pty`    | boolean \| PtyOptions           | Allocate a pseudo-TTY |
-  | `x11`    | boolean \| number \| X11Options | X11 forwarding        |
+  | Property | Type                  | Description           |
+  | -------- | --------------------- | --------------------- |
+  | `env`    | object                | Environment variables |
+  | `pty`    | boolean \| PtyOptions | Allocate a pseudo-TTY |
 
 - **shell**(options?: ShellOptions): Promise\<Channel\> - Starts an interactive shell session.
   Options support `pty` (pseudo-TTY settings or `false`), `env`, and `agentForward`.
@@ -610,7 +606,9 @@ import { Client, generateKeyPair, parseKey, Server } from 'jsr:@ein/ssh2-ts';
 
 - **authentication**(ctx: AuthenticationContext) - Client has requested authentication. `ctx`
   provides `username`, `method`, `accept()`, and `reject()`. Its type narrows on `ctx.method`:
-  - `password`: `ctx.password` contains the password.
+  - `password`: `ctx.password` contains the password. `ctx.requestChange(prompt, callback)` asks for
+    a new one instead of accepting it: `callback` gets the new password and then accepts, rejects or
+    asks again. A client that declines sends its next request instead.
   - `publickey`: `ctx.key` contains `{ algo, data }`, plus `ctx.signature`, `ctx.blob`,
     `ctx.hashAlgo`.
   - `keyboard-interactive`: `ctx.prompt()` method for sending prompts.
@@ -853,15 +851,16 @@ The two features Web Crypto does not cover are provided without any third-party 
   (`src/crypto/chachapoly.wat`, assembled into `src/crypto/chachapoly-wasm.ts` by
   `deno task build:wasm`), with payloads of 2 KiB and more encrypted by the runtime's native
   `chacha20` cipher from `node:crypto` (available in Deno 2.9.4+). Outbound packets with a payload
-  of 2 KiB or more, and those sent while any wait, are sealed in batches on a pool of web Workers
+  of 2 KiB or more, and those sent while any wait, are sealed in batches on a pool of worker threads
   shared by every connection in the process (`src/crypto/chachapoly-thread.ts`), and inbound packets
   of 2 KiB or more are opened there, as many as a socket read brings, so that a transfer's cipher
-  work leaves the main thread. A batch goes to the least busy Worker; the pool grows to half the
-  CPUs (at most 4) and stops after 30 s without work. A connection over a `DenoTransport` reads its
-  socket into one 256 KiB buffer. During a bulk transfer (reads of 32 KiB or more) the next read
-  waits 1 ms when the last one did not fill the buffer, so that it brings many packets at once, and
-  on the server what the connection writes between two such reads, such as the replies to an
-  upload's SFTP writes, goes out in one write before the next read starts.
+  work leaves the main thread. A batch goes to the least busy worker; the pool grows to half the
+  CPUs (at most 4) and stops after 30 s without work. An idle worker does not keep the process
+  alive. A connection over a `DenoTransport` reads its socket into one 256 KiB buffer. During a bulk
+  transfer (reads of 32 KiB or more) the next read waits 1 ms when the last one did not fill the
+  buffer, so that it brings many packets at once, and on the server what the connection writes
+  between two such reads, such as the replies to an upload's SFTP writes, goes out in one write
+  before the next read starts.
 - **`bcrypt` KDF** — used when reading or writing passphrase-protected OpenSSH private keys
   (`src/keygen.ts`, `src/protocol/keyParser.ts`); provided by a vendored `bcrypt_pbkdf`
   implementation (`src/crypto/bcrypt-pbkdf.ts`).

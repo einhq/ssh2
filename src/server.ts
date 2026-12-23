@@ -298,6 +298,8 @@ export class PwdAuthContext extends ServerAuthContext {
   readonly password: string;
 
   private _changeCb?: (newPassword: string) => void;
+  /** The client sent a new password that `requestChange` did not ask for, which is refused */
+  private _unaskedChange = false;
 
   constructor(
     protocol: Protocol,
@@ -317,6 +319,11 @@ export class PwdAuthContext extends ServerAuthContext {
     this.password = password;
   }
 
+  /**
+   * Refuse the password until the user has a new one: `cb` gets the one the client answers
+   * with, and then accepts, rejects or asks again. A client that would rather not sends
+   * its next authentication request instead, and `cb` is not called.
+   */
   requestChange(prompt: string, cb: (newPassword: string) => void): void {
     if (this._changeCb) {
       throw new Error('Change request already in progress');
@@ -328,12 +335,15 @@ export class PwdAuthContext extends ServerAuthContext {
       throw new Error('Callback argument must be a function');
     }
     this._changeCb = cb;
+    this._initialResponse = true;
     this._protocol.authPasswdChg(prompt);
   }
 
   handleNewPassword(newPassword: string): void {
     const cb = this._changeCb;
     this._changeCb = undefined;
+    // The new password is a request of its own, which later ones wait for
+    this._initialResponse = false;
     cb?.(newPassword);
   }
 }
@@ -525,6 +535,15 @@ export class Connection extends EventEmitter<ConnectionEvents> {
     let authCtx: AuthenticationContext | undefined;
     const unsentGlobalRequestsReplies: Array<{ type: string | null; buf: Uint8Array | null }> = [];
 
+    const offerAuth = (ctx: AuthenticationContext) => {
+      const unaskedChange = ctx instanceof PwdAuthContext && ctx['_unaskedChange'];
+      if (this.listenerCount('authentication') > 0 && !unaskedChange) {
+        this.emit('authentication', ctx);
+      } else {
+        ctx.reject();
+      }
+    };
+
     const onAuthDecide = (
       ctx: ServerAuthContext,
       allowed: boolean,
@@ -548,11 +567,7 @@ export class Connection extends EventEmitter<ConnectionEvents> {
           this._protocol.authFailure(methodsLeft, isPartial);
           if (pendingAuths.length) {
             authCtx = pendingAuths.pop();
-            if (this.listenerCount('authentication') > 0) {
-              this.emit('authentication', authCtx!);
-            } else {
-              authCtx!.reject();
-            }
+            offerAuth(authCtx!);
           }
         }
       }
@@ -665,13 +680,12 @@ export class Connection extends EventEmitter<ConnectionEvents> {
             onAuthDecide,
           );
           break;
-        case 'password':
-          if (
-            authCtx && authCtx instanceof PwdAuthContext && (authCtx as PwdAuthContext)['_changeCb']
-          ) {
-            (authCtx as PwdAuthContext).handleNewPassword(
-              (methodData as { newPassword: string }).newPassword,
-            );
+        case 'password': {
+          const change = typeof methodData === 'string'
+            ? undefined
+            : methodData as { oldPassword: string; newPassword: string };
+          if (change && authCtx instanceof PwdAuthContext && authCtx['_changeCb']) {
+            authCtx.handleNewPassword(change.newPassword);
             return;
           }
           ctx = new PwdAuthContext(
@@ -679,10 +693,12 @@ export class Connection extends EventEmitter<ConnectionEvents> {
             username,
             service,
             method,
-            (methodData as { password: string }).password ?? (methodData as string),
+            change ? change.oldPassword : methodData as string,
             onAuthDecide,
           );
+          ctx['_unaskedChange'] = change !== undefined;
           break;
+        }
         case 'none':
         default:
           ctx = new ServerAuthContext(
@@ -707,11 +723,7 @@ export class Connection extends EventEmitter<ConnectionEvents> {
 
       authCtx = ctx;
 
-      if (this.listenerCount('authentication') > 0) {
-        this.emit('authentication', authCtx);
-      } else {
-        authCtx.reject();
-      }
+      offerAuth(ctx);
     };
 
     handlers.USERAUTH_INFO_RESPONSE = (_p, responses) => {

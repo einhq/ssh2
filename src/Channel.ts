@@ -191,9 +191,6 @@ export class Channel extends EventEmitter<ChannelEvents> {
   /** Client connection */
   private _client: ChannelClient;
 
-  /** Has X11 forwarding */
-  private _hasX11 = false;
-
   /** Data and messages the remote's window has not let out yet, oldest first */
   private _queue: Outgoing[] = [];
 
@@ -678,15 +675,6 @@ export class Channel extends EventEmitter<ChannelEvents> {
     this.exitInfo.dump = coreDumped;
     this.exitInfo.desc = desc;
     this.emit('exit-signal', signal, coreDumped, desc);
-  }
-
-  /** Whether X11 forwarding is enabled */
-  get hasX11(): boolean {
-    return this._hasX11;
-  }
-
-  set hasX11(value: boolean) {
-    this._hasX11 = value;
   }
 
   /** Add a callback to be called when channel closes */

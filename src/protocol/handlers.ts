@@ -556,6 +556,7 @@ export function createMessageHandlers(): MessageHandler[] {
 
         self._debug?.('Inbound: Received USERAUTH_PASSWD_CHANGEREQ');
 
+        self._authsQueue.shift();
         const handler = self._handlers.USERAUTH_PASSWD_CHANGEREQ;
         handler?.(self, prompt!);
         break;

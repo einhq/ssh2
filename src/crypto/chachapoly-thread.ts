@@ -13,11 +13,14 @@
  * take any batch: each carries the 64-byte SSH key and its first sequence
  * number, and the cipher and decipher put the results back in order.
  *
- * A worker is started from a Blob URL holding the source of
+ * A worker is started from a data URL holding the source of
  * `chachaPolyWorker`, so it needs no module of its own to be fetched or cached.
- * They stop together once none has had a batch for IDLE_MS.
+ * It keeps the process alive only while it has batches to answer: it is one of
+ * node:worker_threads because a web Worker cannot be unreferenced. They stop
+ * together once none has had a batch for IDLE_MS.
  */
 
+import { type MessagePort, Worker } from 'node:worker_threads';
 import { CHACHAPOLY_WASM } from './chachapoly-wasm.ts';
 
 /** Room for the packets of one batch, before their tags. */
@@ -77,12 +80,16 @@ interface BatchReply {
 }
 
 /**
- * The worker, given node:crypto's createCipheriv. Everything it uses is inside
- * it, since its source is all the worker gets. Its memory layout is that of
- * chacha20.ts. Payloads from NATIVE_MIN bytes on use the native ChaCha20, which
- * is faster than the WebAssembly one once its per-call setup is paid off.
+ * The worker, given node:crypto's createCipheriv and the port to the thread
+ * that started it. Everything it uses is inside it, since its source is all the
+ * worker gets. Its memory layout is that of chacha20.ts. Payloads from
+ * NATIVE_MIN bytes on use the native ChaCha20, which is faster than the
+ * WebAssembly one once its per-call setup is paid off.
  */
-function chachaPolyWorker(createCipheriv: typeof import('node:crypto').createCipheriv): void {
+function chachaPolyWorker(
+  createCipheriv: typeof import('node:crypto').createCipheriv,
+  port: MessagePort,
+): void {
   const KEY_MAIN = 64;
   const KEY_LEN = 96;
   const NONCE = 128;
@@ -96,10 +103,6 @@ function chachaPolyWorker(createCipheriv: typeof import('node:crypto').createCip
     chacha20(key: number, nonce: number, counter: number, data: number, len: number): void;
     poly1305(key: number, msg: number, len: number, out: number): void;
   }
-  type Scope = {
-    onmessage: ((event: MessageEvent<InitRequest | BatchRequest>) => void) | null;
-    postMessage(message: BatchReply, transfer: Transferable[]): void;
-  };
 
   let wasm: Exports;
   let mem: Uint8Array;
@@ -192,13 +195,14 @@ function chachaPolyWorker(createCipheriv: typeof import('node:crypto').createCip
     return { out, lens };
   };
 
-  const scope = self as unknown as Scope;
-  scope.onmessage = ({ data }) => {
+  const reply = (message: BatchReply, transfer: ArrayBuffer[]) =>
+    port.postMessage(message, transfer);
+  port.on('message', (data: InitRequest | BatchRequest) => {
     if (data.op === 'init') {
       wasm = new WebAssembly.Instance(data.wasm).exports as unknown as Exports;
       mem = new Uint8Array(wasm.memory.buffer);
       // READY: this source runs on its own, without the module around it.
-      scope.postMessage({ seq: 0, out: new ArrayBuffer(0) }, []);
+      reply({ seq: 0, out: new ArrayBuffer(0) }, []);
       return;
     }
     mem.set(data.key.subarray(0, 64), KEY_MAIN);
@@ -206,18 +210,18 @@ function chachaPolyWorker(createCipheriv: typeof import('node:crypto').createCip
     const buf = data.buf;
     if (data.op === 'seal') {
       const out = seal(new Uint8Array(buf!, 0, data.used), data.seqno);
-      scope.postMessage({ seq: data.seq, buf, out: out.buffer }, [buf!, out.buffer]);
+      reply({ seq: data.seq, buf, out: out.buffer }, [buf!, out.buffer]);
       return;
     }
     const srcs: Uint8Array[] = [];
     if (buf) srcs.push(new Uint8Array(buf, 0, data.used));
     if (data.shared) srcs.push(new Uint8Array(data.shared, data.from, data.to! - data.from!));
     const { out, lens, error } = open(srcs, data.seqno);
-    scope.postMessage(
+    reply(
       { seq: data.seq, buf, out: out.buffer, lens, error },
       buf ? [buf, out.buffer] : [out.buffer],
     );
-  };
+  });
 }
 
 type Thread = {
@@ -228,7 +232,7 @@ type Thread = {
 };
 
 const threads: Thread[] = [];
-let workerUrl: string | undefined;
+let workerUrl: URL | undefined;
 /**
  * The WebAssembly, compiled once for every worker: they share its code, and the
  * optimized code V8 makes of it once it runs hot, which a worker compiling its
@@ -252,8 +256,8 @@ const stopThread = (stopping: Thread, error: Error) => {
  * Stops every worker once none has had a batch for IDLE_MS. They stop
  * together: a worker the others leave idle during a transfer is kept, since
  * starting one again costs it its warm-up. The timer is set once and looks
- * again when it fires, rather than being set again after every batch. It does
- * not keep the process alive, but the workers do until it fires.
+ * again when it fires, rather than being set again after every batch. Neither
+ * it nor an idle worker keeps the process alive.
  */
 const releaseThreads = () => {
   idleSince = performance.now();
@@ -275,14 +279,18 @@ const releaseThreads = () => {
 
 /** Starts a worker; it takes batches once it says it is ready. One that fails fails the batches it holds. */
 const startThread = (): Thread => {
-  workerUrl ??= URL.createObjectURL(
-    new Blob([
-      `import { createCipheriv } from 'node:crypto';\n(${chachaPolyWorker})(createCipheriv);\n`,
-    ], { type: 'text/javascript' }),
+  workerUrl ??= new URL(
+    `data:text/javascript,${
+      encodeURIComponent(
+        `import { createCipheriv } from 'node:crypto';\n` +
+          `import { parentPort } from 'node:worker_threads';\n` +
+          `(${chachaPolyWorker})(createCipheriv, parentPort);\n`,
+      )
+    }`,
   );
-  const worker = new Worker(workerUrl, { type: 'module' });
+  const worker = new Worker(workerUrl);
   const started: Thread = { worker, warm: false, replies: new Map() };
-  worker.onmessage = ({ data }: MessageEvent<BatchReply>) => {
+  worker.on('message', (data: BatchReply) => {
     if (data.seq === READY) {
       started.warm = true;
       return;
@@ -291,13 +299,14 @@ const startThread = (): Thread => {
     const reply = started.replies.get(data.seq);
     if (!reply) return;
     started.replies.delete(data.seq);
+    if (started.replies.size === 0) worker.unref();
     reply.resolve(data);
     releaseThreads();
-  };
-  worker.onerror = (event) => {
-    event.preventDefault();
-    stopThread(started, new Error(`the chacha20-poly1305 thread failed: ${event.message}`));
-  };
+  });
+  worker.on('error', (error: Error) => {
+    stopThread(started, new Error(`the chacha20-poly1305 thread failed: ${error.message}`));
+  });
+  worker.unref();
   compiled ??= new WebAssembly.Module(CHACHAPOLY_WASM as BufferSource);
   worker.postMessage({ op: 'init', wasm: compiled } satisfies InitRequest);
   threads.push(started);
@@ -333,6 +342,7 @@ const request = (
   const owner = startedThread();
   const seq = nextSeq++;
   const { promise, resolve, reject } = Promise.withResolvers<BatchReply>();
+  if (owner.replies.size === 0) owner.worker.ref();
   owner.replies.set(seq, { resolve, reject });
   owner.worker.postMessage(
     {

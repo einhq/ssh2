@@ -1127,15 +1127,6 @@ Deno.test('auth: publickey auth with user private key', async () => {
 });
 
 // =============================================================================
-// PwdAuthContext — password change flow
-// =============================================================================
-
-// NOTE: password change flow (requestChange) cannot be tested end-to-end because
-// the Client class does not implement USERAUTH_PASSWD_CHANGEREQ handling.
-// The PwdAuthContext.requestChange method is covered by the server code path but
-// requires a lower-level client that processes SSH message type 60.
-
-// =============================================================================
 // exec() channel request tests
 // =============================================================================
 

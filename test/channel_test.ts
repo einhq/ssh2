@@ -653,23 +653,6 @@ Deno.test('Channel: addCallback and flushCallbacks', () => {
 });
 
 // =============================================================================
-// hasX11 getter/setter
-// =============================================================================
-
-Deno.test('Channel: hasX11 getter returns false by default', () => {
-  const client = createMockClient();
-  const chan = new Channel(client, makeInfo());
-  assertEquals(chan.hasX11, false);
-});
-
-Deno.test('Channel: hasX11 setter updates the value', () => {
-  const client = createMockClient();
-  const chan = new Channel(client, makeInfo());
-  chan.hasX11 = true;
-  assertEquals(chan.hasX11, true);
-});
-
-// =============================================================================
 // stderr on server side (StderrWritable.write)
 // =============================================================================
 
