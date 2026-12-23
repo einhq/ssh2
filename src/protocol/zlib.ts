@@ -1,123 +1,86 @@
 /**
- * SSH Protocol Compression
+ * SSH packet compression (RFC 4253 6.2).
  *
- * Provides zlib compression/decompression for SSH packets using Web Compression API.
- * Note: Web Compression API doesn't support stateful compression with partial flush
- * like traditional zlib, so each packet is compressed independently.
+ * Each direction of a connection is one zlib stream: a packet refers back to the
+ * data of those before it, and is flushed so that the peer can read it at once.
+ * `node:zlib` provides this; the Compression Streams API cannot flush.
  */
+
+import { constants, createDeflate, createInflate, type Deflate, type Inflate } from 'node:zlib';
 
 import { allocBytes, concatBytes } from '../utils/binary.ts';
 
-const MAX_OUTPUT_LENGTH = 256 * 1024 * 1024; // 256 MB max
+/** The longest payload a packet may decompress to, OpenSSH's own limit on a packet. */
+export const MAX_DECOMPRESSED_LENGTH = 256 * 1024;
 
-/**
- * Zlib compressor using Web Compression API
- *
- * Uses 'deflate-raw' format (raw DEFLATE without zlib wrapper).
- * Note: This is a simplified implementation that compresses each packet
- * independently without dictionary sharing across packets.
- */
-export class ZlibCompressor {
-  /**
-   * Compress data using Web Compression API
-   */
-  async compressAsync(data: Uint8Array): Promise<Uint8Array> {
-    const stream = new CompressionStream('deflate-raw');
-    const writer = stream.writable.getWriter();
-    const reader = stream.readable.getReader();
+const OPTIONS = { flush: constants.Z_PARTIAL_FLUSH };
 
-    // Start reading in background (required for Deno's Web Compression API)
-    const readPromise = (async () => {
-      const chunks: Uint8Array[] = [];
-      while (true) {
-        const { done, value } = await reader.read();
-        if (done) break;
-        chunks.push(value);
+/** Pass one packet through `stream`, and settle with all it gives for it. */
+function transform(
+  stream: Deflate | Inflate,
+  data: Uint8Array,
+  limit = Infinity,
+): Promise<Uint8Array> {
+  return new Promise((resolve, reject) => {
+    const chunks: Uint8Array[] = [];
+    let length = 0;
+    const onData = (chunk: Uint8Array) => {
+      length += chunk.length;
+      if (length > limit) {
+        stream.destroy(new Error(`a packet decompresses to more than ${limit} bytes`));
+        return;
       }
-      return chunks;
-    })();
+      // Not as the Buffer it is, whose slice() would not copy
+      chunks.push(new Uint8Array(chunk.buffer, chunk.byteOffset, chunk.length));
+    };
+    stream.on('data', onData);
+    stream.write(data, (err) => {
+      stream.off('data', onData);
+      // Deno reports data that is no zlib stream to `errored`, not to this callback
+      const failure = err ?? stream.errored;
+      if (failure) reject(failure);
+      else resolve(chunks.length === 1 ? chunks[0] : concatBytes(chunks));
+    });
+  });
+}
 
-    // Write data (copy to avoid SharedArrayBuffer issues), close, and read every chunk
-    const [chunks] = await Promise.all([
-      readPromise,
-      writer.write(new Uint8Array(data)),
-      writer.close(),
-    ]);
+/** Compresses the packets of one direction. The next one goes in when the last has come out. */
+export class ZlibCompressor {
+  private _stream = createDeflate(OPTIONS);
 
-    // Concatenate chunks
-    if (chunks.length === 0) {
-      return allocBytes(0);
-    }
-    if (chunks.length === 1) {
-      return chunks[0];
-    }
-
-    return concatBytes(chunks);
+  constructor() {
+    // Each failure is the packet's, whose promise rejects
+    this._stream.on('error', () => {});
   }
 
-  /**
-   * Clean up resources
-   */
+  compress(payload: Uint8Array): Promise<Uint8Array> {
+    return transform(this._stream, payload);
+  }
+
+  /** Free the stream; a packet after this is refused. */
   cleanup(): void {
-    // Web Compression API doesn't require explicit cleanup
+    this._stream.destroy();
   }
 }
 
-/**
- * Zlib decompressor using Web Compression API
- */
+/** Decompresses the packets of one direction, one at a time as {@link ZlibCompressor}. */
 export class ZlibDecompressor {
-  private _totalOutput = 0;
+  private _stream = createInflate(OPTIONS);
 
-  /**
-   * Decompress data asynchronously
-   */
-  async decompressAsync(data: Uint8Array): Promise<Uint8Array> {
-    const stream = new DecompressionStream('deflate-raw');
-    const writer = stream.writable.getWriter();
-    const reader = stream.readable.getReader();
-
-    // Start reading in background (required for Deno's Web Compression API)
-    const readPromise = (async () => {
-      const chunks: Uint8Array[] = [];
-      while (true) {
-        const { done, value } = await reader.read();
-        if (done) break;
-        chunks.push(value);
-
-        this._totalOutput += value.length;
-        if (this._totalOutput > MAX_OUTPUT_LENGTH) {
-          throw new Error(`Output length exceeded maximum of ${MAX_OUTPUT_LENGTH}`);
-        }
-      }
-      return chunks;
-    })();
-
-    // Write data (convert to ArrayBuffer for compatibility), close, and read every chunk.
-    // Data that is no deflate stream rejects all three, and a rejection nobody awaits
-    // would end the process.
-    const [chunks] = await Promise.all([
-      readPromise,
-      writer.write(new Uint8Array(data)),
-      writer.close(),
-    ]);
-
-    // Concatenate chunks
-    if (chunks.length === 0) {
-      return allocBytes(0);
-    }
-    if (chunks.length === 1) {
-      return chunks[0];
-    }
-
-    return concatBytes(chunks);
+  constructor() {
+    this._stream.on('error', () => {});
   }
 
-  /**
-   * Clean up resources
-   */
+  /** Rejects for data that does not continue the stream, or gives nothing or too much. */
+  async decompress(data: Uint8Array): Promise<Uint8Array> {
+    const payload = await transform(this._stream, data, MAX_DECOMPRESSED_LENGTH);
+    if (payload.length === 0) throw new Error('a packet decompresses to nothing');
+    return payload;
+  }
+
+  /** Free the stream; a packet after this is refused. */
   cleanup(): void {
-    // Web Compression API doesn't require explicit cleanup
+    this._stream.destroy();
   }
 }
 

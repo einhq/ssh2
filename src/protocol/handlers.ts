@@ -503,10 +503,6 @@ export function createMessageHandlers(): MessageHandler[] {
 
     self._authsQueue.shift();
 
-    // Enable compression after auth success (for 'zlib@openssh.com')
-    // deno-lint-ignore no-explicit-any
-    (self as any).enableCompression?.();
-
     const handler = self._handlers.USERAUTH_SUCCESS;
     handler?.(self);
   };

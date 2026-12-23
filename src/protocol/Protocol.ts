@@ -202,7 +202,7 @@ export class Protocol extends EventEmitter implements FatalErrorProtocol, Handle
   // Compression is stateful and stays serialized here. Ciphers reserve their
   // own sequence/IV and ordered transport slots synchronously, so independent
   // async encryptions can remain in flight without reordering their writes.
-  private _outboundPackets: OutboundPayload[] = [];
+  private _outboundPackets: Uint8Array[] = [];
   private _sendingPacket = false;
   private _packetDrainPromise: Promise<void> = Promise.resolve();
   private _pendingEncryptions = new Set<Promise<void>>();
@@ -213,9 +213,11 @@ export class Protocol extends EventEmitter implements FatalErrorProtocol, Handle
     write: PacketWriter;
   };
 
-  // Compression state
-  private _compress = false;
-  private _decompress = false;
+  // Compression: the algorithms the keys in use were agreed with, and the stream of
+  // each direction while it is compressed
+  private _outboundCompression = 'none';
+  private _inboundCompression = 'none';
+  private _authenticated = false;
   private _compressor: ZlibCompressor | undefined;
   private _decompressor: ZlibDecompressor | undefined;
 
@@ -314,6 +316,11 @@ export class Protocol extends EventEmitter implements FatalErrorProtocol, Handle
   _destruct(reason?: string): void {
     this._packetRW.read.cleanup();
     this._packetRW.write.cleanup();
+    this._compressor?.cleanup();
+    this._compressor = undefined;
+    this._decompressor?.cleanup();
+    this._decompressor = undefined;
+    this._outboundPackets.length = 0;
     this._cipher?.free();
     this._decipher?.free();
 
@@ -573,11 +580,7 @@ export class Protocol extends EventEmitter implements FatalErrorProtocol, Handle
       return;
     }
 
-    // Decompress if enabled
-    let data = payload;
-    if (this._decompress && this._decompressor) {
-      data = await this._decompressor.decompressAsync(payload);
-    }
+    const data = this._decompressor ? await this._decompressor.decompress(payload) : payload;
 
     const type = data[0];
 
@@ -610,6 +613,9 @@ export class Protocol extends EventEmitter implements FatalErrorProtocol, Handle
       );
       return;
     }
+
+    // The server compresses from the packet after this one, and the client from its next
+    if (type === MESSAGE.USERAUTH_SUCCESS && !this._server) this._startDelayedCompression();
 
     // Look up message handler
     const handler = MESSAGE_HANDLERS[type];
@@ -1550,6 +1556,9 @@ export class Protocol extends EventEmitter implements FatalErrorProtocol, Handle
     // deno-lint-ignore no-explicit-any
     ((this._packetRW.write as unknown) as { _protocol: { _cipher: Cipher } })._protocol._cipher =
       this._cipher;
+
+    this._outboundCompression = isServer ? algorithms.sc.compress : algorithms.cs.compress;
+    this._resetCompressor();
   }
 
   /**
@@ -1598,38 +1607,38 @@ export class Protocol extends EventEmitter implements FatalErrorProtocol, Handle
         macKey,
       },
     });
+
+    this._inboundCompression = isServer ? algorithms.cs.compress : algorithms.sc.compress;
+    this._resetDecompressor();
   }
 
-  /**
-   * Enable compression after authentication success
-   * For 'zlib@openssh.com', compression starts after auth success
-   */
-  enableCompression(): void {
-    const algorithms = this._kexHandler.state.algorithms;
-    if (!algorithms) {
-      this._debug?.('Cannot enable compression: no algorithms negotiated');
-      return;
-    }
+  /** Whether packets are compressed now with `algorithm`: `zlib@openssh.com` waits for the sign-in. */
+  private _compresses(algorithm: string): boolean {
+    return algorithm === 'zlib' || (algorithm === 'zlib@openssh.com' && this._authenticated);
+  }
 
-    const isServer = this._server;
-    // For server: outbound uses sc.compress, inbound uses cs.compress
-    // For client: outbound uses cs.compress, inbound uses sc.compress
-    const outboundCompress = isServer ? algorithms.sc.compress : algorithms.cs.compress;
-    const inboundCompress = isServer ? algorithms.cs.compress : algorithms.sc.compress;
+  /** Start the outbound stream anew, as each key exchange does (RFC 4253 6.2), or end it. */
+  private _resetCompressor(): void {
+    this._compressor?.cleanup();
+    this._compressor = this._compresses(this._outboundCompression)
+      ? new ZlibCompressor()
+      : undefined;
+  }
 
-    // Enable outbound compression
-    if (outboundCompress === 'zlib@openssh.com' || outboundCompress === 'zlib') {
-      this._compress = true;
-      this._compressor = new ZlibCompressor();
-      this._debug?.(`Enabled outbound compression: ${outboundCompress}`);
-    }
+  /** The inbound counterpart of {@link _resetCompressor}. */
+  private _resetDecompressor(): void {
+    this._decompressor?.cleanup();
+    this._decompressor = this._compresses(this._inboundCompression)
+      ? new ZlibDecompressor()
+      : undefined;
+  }
 
-    // Enable inbound decompression
-    if (inboundCompress === 'zlib@openssh.com' || inboundCompress === 'zlib') {
-      this._decompress = true;
-      this._decompressor = new ZlibDecompressor();
-      this._debug?.(`Enabled inbound decompression: ${inboundCompress}`);
-    }
+  /** Start the directions that wait for USERAUTH_SUCCESS, once it is sent or received. */
+  private _startDelayedCompression(): void {
+    if (this._authenticated) return;
+    this._authenticated = true;
+    if (this._outboundCompression === 'zlib@openssh.com') this._resetCompressor();
+    if (this._inboundCompression === 'zlib@openssh.com') this._resetDecompressor();
   }
 
   /**
@@ -1672,14 +1681,22 @@ export class Protocol extends EventEmitter implements FatalErrorProtocol, Handle
       return;
     }
 
-    if (!this._compress || !this._compressor) {
+    if (this._compressor) {
+      // Copied now, since the caller may fill its buffers again
+      this._outboundPackets.push(
+        payload instanceof Uint8Array ? payload : concatBytes([...payload.parts]),
+      );
+      if (!this._sendingPacket) {
+        this._packetDrainPromise = this._drainOutboundPackets(this._compressor);
+      }
+    } else {
       this._encryptPacket(payload);
-      return;
     }
 
-    this._outboundPackets.push(payload);
-    if (!this._sendingPacket) {
-      this._packetDrainPromise = this._drainOutboundPackets();
+    if (
+      this._server && payload instanceof Uint8Array && payload[0] === MESSAGE.USERAUTH_SUCCESS
+    ) {
+      this._startDelayedCompression();
     }
   }
 
@@ -1708,33 +1725,25 @@ export class Protocol extends EventEmitter implements FatalErrorProtocol, Handle
     }
   }
 
-  private async _drainOutboundPackets(): Promise<void> {
-    if (this._sendingPacket) return;
+  /** Compress and send the packets waiting, and those that join them meanwhile, in order. */
+  private async _drainOutboundPackets(compressor: ZlibCompressor): Promise<void> {
     this._sendingPacket = true;
-
     try {
-      for (let i = 0; i < this._outboundPackets.length; i++) {
-        const payload = this._outboundPackets[i];
-        let data = payload instanceof Uint8Array ? payload : allocBytes(payload.length);
-        if (!(payload instanceof Uint8Array)) {
-          let dataOffset = 0;
-          for (const part of payload.parts) {
-            data.set(part, dataOffset);
-            dataOffset += part.length;
-          }
+      let payload: Uint8Array | undefined;
+      while ((payload = this._outboundPackets.shift())) {
+        const data = await compressor.compress(payload);
+        // The connection has ended, and the stream with it
+        if (this._compressor !== compressor) {
+          this._outboundPackets.length = 0;
+          return;
         }
-        data = await this._compressor!.compressAsync(data);
         this._encryptPacket(data);
       }
-      this._outboundPackets.length = 0;
     } catch (err) {
       this._outboundPackets.length = 0;
-      this._onError?.(err as Error);
+      if (this._compressor === compressor) this._onError?.(err as Error);
     } finally {
       this._sendingPacket = false;
-      if (this._outboundPackets.length > 0) {
-        this._packetDrainPromise = this._drainOutboundPackets();
-      }
     }
   }
 
@@ -2723,9 +2732,6 @@ export class Protocol extends EventEmitter implements FatalErrorProtocol, Handle
 
     this._debug?.('Outbound: Sending USERAUTH_SUCCESS');
     this._sendPacket(payload);
-
-    // Enable compression after auth success (for 'zlib@openssh.com')
-    this.enableCompression();
   }
 
   /**

@@ -386,11 +386,16 @@ export const SUPPORTED_MAC = [
 export const DEFAULT_COMPRESSION = [
   'none',
   'zlib@openssh.com',
-  'zlib',
 ];
 
-/** All supported compression algorithms. */
-export const SUPPORTED_COMPRESSION = [...DEFAULT_COMPRESSION];
+/**
+ * All supported compression algorithms (superset of {@link DEFAULT_COMPRESSION}).
+ * `zlib` compresses from the key exchange on, before the client has signed in.
+ */
+export const SUPPORTED_COMPRESSION = [
+  ...DEFAULT_COMPRESSION,
+  'zlib',
+];
 
 /** Whether Curve25519 key exchange is supported (always true; provided via Web Crypto). */
 export const curve25519Supported = true;

@@ -1,170 +1,102 @@
 /**
- * Tests for zlib compression module (Web Compression API)
+ * Compression of the packets of one direction (RFC 4253 6.2), and the packet
+ * reader and writer.
  */
 
-import { assertEquals, assertRejects } from '@std/assert';
+import { assertEquals, assertLess, assertRejects } from '@std/assert';
+import { createDeflateRaw, deflateSync, inflateSync } from 'node:zlib';
 import {
+  MAX_DECOMPRESSED_LENGTH,
   PacketReader,
   PacketWriter,
   ZlibCompressor,
   ZlibDecompressor,
 } from '../src/protocol/zlib.ts';
-import { allocBytes, fromString, toUtf8 } from '../src/utils/binary.ts';
+import { allocBytes, concatBytes, fromString } from '../src/utils/binary.ts';
 
-// Async compression tests
-Deno.test('ZlibCompressor compressAsync compresses data', async () => {
-  const compressor = new ZlibCompressor();
-  const data = fromString('Hello, World!');
-  const compressed = await compressor.compressAsync(data);
+/** `n` bytes that compress to more than half their size. */
+function letters(n: number): Uint8Array {
+  return crypto.getRandomValues(new Uint8Array(n)).map((b) => 97 + b % 26);
+}
 
-  // Compressed data should be different from original
-  assertEquals(compressed.length > 0, true);
-});
-
-Deno.test('ZlibDecompressor decompressAsync decompresses data', async () => {
+Deno.test('zlib: packets of any size come out as they went in', async () => {
   const compressor = new ZlibCompressor();
   const decompressor = new ZlibDecompressor();
-
-  const original = fromString('Hello, World!');
-  const compressed = await compressor.compressAsync(original);
-  const decompressed = await decompressor.decompressAsync(compressed);
-
-  assertEquals(toUtf8(decompressed), 'Hello, World!');
-});
-
-Deno.test('ZlibCompressor and ZlibDecompressor round-trip', async () => {
-  const compressor = new ZlibCompressor();
-  const decompressor = new ZlibDecompressor();
-
-  const testData = 'The quick brown fox jumps over the lazy dog. '.repeat(100);
-  const original = fromString(testData);
-
-  const compressed = await compressor.compressAsync(original);
-  const decompressed = await decompressor.decompressAsync(compressed);
-
-  assertEquals(toUtf8(decompressed), testData);
-});
-
-Deno.test('ZlibCompressor compresses empty data', async () => {
-  const compressor = new ZlibCompressor();
-  const data = new Uint8Array(0);
-  const compressed = await compressor.compressAsync(data);
-
-  // Empty input should produce some output (header/footer)
-  assertEquals(compressed instanceof Uint8Array, true);
-});
-
-Deno.test('ZlibDecompressor handles empty compressed data', async () => {
-  const compressor = new ZlibCompressor();
-  const decompressor = new ZlibDecompressor();
-
-  const empty = new Uint8Array(0);
-  const compressed = await compressor.compressAsync(empty);
-  const decompressed = await decompressor.decompressAsync(compressed);
-
-  assertEquals(decompressed.length, 0);
-});
-
-Deno.test('ZlibDecompressor rejects data that is no whole deflate stream, and leaves nothing unhandled', async () => {
-  const whole = await new ZlibCompressor().compressAsync(fromString('hello hello hello'));
-  for (const data of [new Uint8Array([0xff, 0xff, 0xff]), whole.subarray(0, whole.length - 2)]) {
-    await assertRejects(() => new ZlibDecompressor().decompressAsync(data), TypeError);
-    // An unhandled rejection is reported once the event loop turns
-    await new Promise((resolve) => setTimeout(resolve, 0));
+  const packets = [
+    new Uint8Array([98]),
+    letters(32768),
+    new Uint8Array(32768),
+    crypto.getRandomValues(new Uint8Array(32768)),
+    new Uint8Array(MAX_DECOMPRESSED_LENGTH),
+    fromString('hello'),
+  ];
+  for (const packet of packets) {
+    const payload = await decompressor.decompress(await compressor.compress(packet));
+    assertEquals(payload.constructor, Uint8Array);
+    assertEquals(payload, packet);
   }
-});
-
-Deno.test('ZlibCompressor compresses binary data', async () => {
-  const compressor = new ZlibCompressor();
-  const decompressor = new ZlibDecompressor();
-
-  // Binary data with various byte values
-  const original = new Uint8Array(256);
-  for (let i = 0; i < 256; i++) {
-    original[i] = i;
-  }
-
-  const compressed = await compressor.compressAsync(original);
-  const decompressed = await decompressor.decompressAsync(compressed);
-
-  assertEquals(decompressed.length, original.length);
-  for (let i = 0; i < original.length; i++) {
-    assertEquals(decompressed[i], original[i]);
-  }
-});
-
-Deno.test('ZlibCompressor handles repeated data well', async () => {
-  const compressor = new ZlibCompressor();
-  const decompressor = new ZlibDecompressor();
-
-  // Highly compressible data
-  const original = new Uint8Array(10000);
-  original.fill(0x41); // All 'A's
-
-  const compressed = await compressor.compressAsync(original);
-
-  // Compressed should be much smaller
-  assertEquals(compressed.length < original.length / 10, true);
-
-  const decompressed = await decompressor.decompressAsync(compressed);
-  assertEquals(decompressed.length, original.length);
-});
-
-Deno.test('ZlibCompressor cleanup does not throw', () => {
-  const compressor = new ZlibCompressor();
   compressor.cleanup();
-  // Should not throw
-});
-
-Deno.test('ZlibDecompressor cleanup does not throw', () => {
-  const decompressor = new ZlibDecompressor();
   decompressor.cleanup();
-  // Should not throw
 });
 
-// Multiple compressions
-Deno.test('ZlibCompressor handles multiple compressions', async () => {
+Deno.test('zlib: the packets are one zlib stream, and refer to those before them', async () => {
   const compressor = new ZlibCompressor();
+  const packet = letters(4000);
+  const first = await compressor.compress(packet);
+  const second = await compressor.compress(packet);
+  assertLess(second.length, first.length / 10);
+  compressor.cleanup();
 
-  const messages = ['Hello', 'World', 'Foo', 'Bar', 'Baz'];
-
-  for (const msg of messages) {
-    const original = fromString(msg);
-    const compressed = await compressor.compressAsync(original);
-    const decompressor = new ZlibDecompressor();
-    const decompressed = await decompressor.decompressAsync(compressed);
-    assertEquals(toUtf8(decompressed), msg);
-  }
+  // The zlib header is on the first alone
+  assertEquals(first[0], 0x78);
+  const whole = inflateSync(concatBytes([first, second]), { finishFlush: 2 });
+  assertEquals(new Uint8Array(whole), concatBytes([packet, packet]));
 });
 
-// Large data test
-Deno.test('ZlibCompressor handles large data', async () => {
+Deno.test('zlib: what is no zlib stream is refused, and leaves nothing unhandled', async () => {
+  const raw = createDeflateRaw();
+  raw.end(fromString('hello hello hello'));
+  const chunks: Uint8Array[] = [];
+  for await (const chunk of raw) chunks.push(chunk);
+
+  for (const data of [concatBytes(chunks), new Uint8Array([1, 2, 3, 4, 5, 6, 7])]) {
+    const decompressor = new ZlibDecompressor();
+    await assertRejects(() => decompressor.decompress(data), Error, 'incorrect header check');
+    await assertRejects(() => decompressor.decompress(data), Error);
+    decompressor.cleanup();
+  }
+  // A rejection that nobody awaits would end the process here
+  await new Promise((resolve) => setTimeout(resolve, 0));
+});
+
+Deno.test('zlib: a packet that gives nothing is refused, as one after the stream has ended', async () => {
+  const decompressor = new ZlibDecompressor();
+  const ended = new Uint8Array(deflateSync(fromString('the end')));
+  assertEquals(await decompressor.decompress(ended), fromString('the end'));
+  await assertRejects(() => decompressor.decompress(ended), Error, 'decompresses to nothing');
+  decompressor.cleanup();
+});
+
+Deno.test('zlib: a packet that expands past the limit is refused', async () => {
+  const compressor = new ZlibCompressor();
+  const bomb = await compressor.compress(new Uint8Array(20 * 1024 * 1024));
+  assertLess(bomb.length, 35000);
+  compressor.cleanup();
+
+  const decompressor = new ZlibDecompressor();
+  await assertRejects(() => decompressor.decompress(bomb), Error, 'decompresses to more than');
+  decompressor.cleanup();
+});
+
+Deno.test('zlib: a stream that was cleaned up refuses packets', async () => {
   const compressor = new ZlibCompressor();
   const decompressor = new ZlibDecompressor();
-
-  // 1MB of random-ish data
-  const original = new Uint8Array(1024 * 1024);
-  for (let i = 0; i < original.length; i++) {
-    original[i] = (i * 17 + 31) % 256;
-  }
-
-  const compressed = await compressor.compressAsync(original);
-  const decompressed = await decompressor.decompressAsync(compressed);
-
-  assertEquals(decompressed.length, original.length);
-
-  // Verify first and last few bytes
-  for (let i = 0; i < 100; i++) {
-    assertEquals(decompressed[i], original[i]);
-  }
-  for (let i = original.length - 100; i < original.length; i++) {
-    assertEquals(decompressed[i], original[i]);
-  }
+  const packet = await compressor.compress(fromString('hello'));
+  compressor.cleanup();
+  decompressor.cleanup();
+  await assertRejects(() => compressor.compress(fromString('hello')));
+  await assertRejects(() => decompressor.decompress(packet));
 });
-
-// =============================================================================
-// PacketWriter / PacketReader tests
-// =============================================================================
 
 Deno.test('PacketReader read returns data as-is', () => {
   const reader = new PacketReader();

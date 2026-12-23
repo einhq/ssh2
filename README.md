@@ -66,9 +66,9 @@ This fork is a complete rewrite of ssh2 for the Deno ecosystem. The major change
 
 - **TypeScript-first**: Written entirely in TypeScript with complete type definitions.
 - **Deno runtime**: Uses Deno's built-in APIs and test framework instead of Node.js.
-- **Web Standard APIs**: Uses Web Crypto API, Web Compression API
-  (CompressionStream/DecompressionStream), and other web standards instead of Node.js built-ins. The
-  one exception is ChaCha20, which comes from `node:crypto`; see [Cryptography](#cryptography).
+- **Web Standard APIs**: Uses the Web Crypto API and other web standards instead of Node.js
+  built-ins, but for ChaCha20, which comes from `node:crypto` (see [Cryptography](#cryptography)),
+  and [compression](#compression), from `node:zlib`.
 - **Promise/async-await only**: All client methods return Promises. No callback overloads.
 - **No DSA support**: DSA keys are deprecated and not supported by Web Crypto API. All DSA code and
   tests have been removed.
@@ -825,7 +825,15 @@ via `algorithms.serverHostKey`)
 
 ### Compression
 
-**Default:** `none`, `zlib@openssh.com`, `zlib`
+**Default:** `none`, `zlib@openssh.com`
+
+**Also supported:** `zlib`
+
+The client's order decides: this one asks for no compression unless `algorithms.compress` puts
+`zlib@openssh.com` first, and a server with the defaults compresses for a client that asks for it,
+as `ssh -C` does. `zlib@openssh.com` starts once the client has signed in; `zlib` starts right after
+the key exchange, which lets anyone who can connect reach the decompressor. A packet that
+decompresses to more than 256 KiB ends its connection.
 
 ### Cryptography
 

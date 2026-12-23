@@ -2,7 +2,7 @@
  * An OpenSSH sshd to connect to, and a connection of the client to it.
  */
 
-import { Client } from '../src/client.ts';
+import { type AlgorithmConfig, Client } from '../src/client.ts';
 
 /** The system's sshd, if it has one. */
 export const SSHD = ['/usr/sbin/sshd', '/usr/bin/sshd'].find((p) => {
@@ -126,6 +126,7 @@ export async function connect(
   port: number,
   privateKey: string,
   onKex?: (algorithm: string) => void,
+  algorithms?: AlgorithmConfig,
 ): Promise<Client> {
   const client = new Client();
   if (onKex) client.on('handshake', (negotiated) => onKex(negotiated.kex));
@@ -134,6 +135,7 @@ export async function connect(
     port,
     username: USER,
     privateKey,
+    algorithms,
     readyTimeout: 10000,
     hostVerifier: () => true,
     debug: Deno.env.get('DBG') ? (m: string) => console.log('[C]', m) : undefined,
