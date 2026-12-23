@@ -7,6 +7,7 @@
 
 import type { Transport } from './adapters/types.ts';
 import { type Agent, AgentContext, createAgent, isAgent } from './agent.ts';
+import { serveAgent } from './agent-forward.ts';
 import {
   Channel,
   type ChannelInfo,
@@ -80,7 +81,8 @@ export type AuthMethod =
 export interface PasswordAuth {
   type: 'password';
   username: string;
-  password: string;
+  /** The password, or a provider asked up to `passwordAttempts` times */
+  password: string | PasswordProvider;
 }
 
 /**
@@ -89,11 +91,12 @@ export interface PasswordAuth {
 export interface PublicKeyAuth {
   type: 'publickey';
   username: string;
+  /** The private key */
   key: ParsedKey;
 }
 
 /**
- * Authentication request for agent
+ * Authentication request for agent: each of its keys is tried, in the agent's order
  */
 export interface AgentAuth {
   type: 'agent';
@@ -107,7 +110,11 @@ export interface AgentAuth {
 export interface KeyboardInteractiveAuth {
   type: 'keyboard-interactive';
   username: string;
-  prompt: (
+  /**
+   * Answers the server's prompts; the ready timeout does not run until it does. Without
+   * it they are emitted as 'keyboard-interactive'.
+   */
+  prompt?: (
     name: string,
     instructions: string,
     lang: string,
@@ -145,21 +152,31 @@ export type AuthRequest =
   | NoneAuth;
 
 /**
- * Authentication handler context
+ * What an authentication handler chooses from
  */
 export interface AuthContext {
+  /** The username of the configuration */
   username: string;
-  method: AuthMethod;
+  /** The method just tried; undefined when nothing has been */
+  method?: AuthMethod;
+  /** Whether the server accepted that method and wants another one as well */
   partialSuccess: boolean;
-  allowed: AuthMethod[];
+  /**
+   * The methods the server says can go on, by their names in the protocol (an agent's keys
+   * are 'publickey'). Empty before the first attempt, which 'none' can be to learn them.
+   */
+  allowed: string[];
 }
 
 /**
- * Authentication handler function
+ * Chooses the next authentication attempt: the name of a method, which is tried with what
+ * the configuration has for it, a request with credentials of its own, or `false` to give
+ * up. It is called before the first attempt and after each one the server did not let the
+ * user in on. The ready timeout does not run until it answers.
  */
 export type AuthHandler = (
   context: AuthContext,
-  callback: (nextAuth: AuthRequest | false) => void,
+  callback: (nextAuth: AuthMethod | AuthRequest | false) => void,
 ) => void;
 
 /**
@@ -196,11 +213,18 @@ export interface ClientConfig {
   passphrase?: string;
   /** SSH agent for authentication */
   agent?: Agent | string;
-  /** Enable agent forwarding */
+  /**
+   * Forward the agent to every command and shell that does not say otherwise: programs on
+   * the server can then list its keys and sign with them, while the connection lasts
+   */
   agentForward?: boolean;
   /** Try keyboard-interactive authentication */
   tryKeyboard?: boolean;
-  /** Custom authentication handler */
+  /**
+   * The methods to try instead of the client's own, in order, each with what the
+   * configuration has for it; or a function that chooses each attempt. In a list, a method
+   * with nothing configured or that the server does not allow is passed over.
+   */
   authHandler?: AuthHandler | AuthMethod[];
   /** Local hostname for hostbased auth */
   localHostname?: string;
@@ -216,8 +240,6 @@ export interface ClientConfig {
   keepaliveCountMax?: number;
   /** Custom identification string */
   ident?: string;
-  /** Strict vendor checking */
-  strictVendor?: boolean;
   /** Host key verifier - return true/false or a Promise resolving to boolean */
   hostVerifier?: (key: Uint8Array | string) => boolean | Promise<boolean>;
   /** Hash algorithm for host key verification */
@@ -236,7 +258,10 @@ export interface ExecOptions {
   env?: Record<string, string>;
   /** Pseudo-TTY settings */
   pty?: PtyOptions | boolean;
-  /** Agent forwarding */
+  /**
+   * Forward the agent (default: the connection's `agentForward`). OpenSSH's sshd gives an
+   * agent once forwarded to every later command on the connection
+   */
   agentForward?: boolean;
 }
 
@@ -260,7 +285,7 @@ export interface ShellOptions {
   env?: Record<string, string>;
   /** Pseudo-TTY settings */
   pty?: PtyOptions | boolean;
-  /** Agent forwarding */
+  /** Forward the agent (default: the connection's `agentForward`) */
   agentForward?: boolean;
 }
 
@@ -323,10 +348,13 @@ export class Client extends EventEmitter<ClientEvents> {
   private _agentKey?: ParsedKey;
   private _privateKey?: ParsedKey;
   private _remoteVer?: string;
-  /** Our auth methods not yet tried, in order */
-  private _authPending: AuthMethod[] = [];
-  private _authCurrent?: AuthMethod;
+  /** Our auth attempts not yet made, in order; unused with an authHandler function */
+  private _authPending: AuthRequest[] = [];
+  /** The auth attempt under way, or the last one */
+  private _auth?: AuthRequest;
+  /** What the server's last refusal said: the methods that can go on, and partial success */
   private _authAllowed: string[] = [];
+  private _authPartial = false;
   private _passwordAttempt = 0;
   /** The password last sent, which a password change repeats */
   private _passwordSent = '';
@@ -338,6 +366,8 @@ export class Client extends EventEmitter<ClientEvents> {
   /** Pending CHANNEL_SUCCESS/FAILURE replies per local channel id, in request order */
   private _chanReplies = new Map<number, Array<(ok: boolean) => void>>();
   private _exchanges = 0;
+  /** Whether the server was asked to forward the agent, and so may open channels to it */
+  private _agentForwarding = false;
   private _config:
     & Required<
       Pick<
@@ -406,8 +436,10 @@ export class Client extends EventEmitter<ClientEvents> {
     }
 
     if (config.agentForward && !this._agent) {
-      throw new Error('You must set a valid agent path to allow agent forwarding');
+      throw new Error('You must set a valid agent to allow agent forwarding');
     }
+
+    this._agentForwarding = false;
 
     // Build algorithm offer
     const algorithms = this._buildAlgorithms(config.algorithms);
@@ -521,6 +553,18 @@ export class Client extends EventEmitter<ClientEvents> {
         this._armReadyTimeout();
       }
     }
+  }
+
+  /**
+   * Ask a callback-style function that may wait on a person, with the ready timeout paused.
+   * Rejects when it throws, or returns a promise that rejects.
+   */
+  private _ask<T>(ask: (answer: (value: T) => void) => unknown): Promise<T> {
+    return this._whilePaused(() =>
+      new Promise<T>((resolve, reject) => {
+        Promise.resolve(ask(resolve)).catch(reject);
+      })
+    );
   }
 
   /**
@@ -672,32 +716,31 @@ export class Client extends EventEmitter<ClientEvents> {
       }
     };
 
-    handlers.USERAUTH_FAILURE = (_p, authMethods, _partialSuccess) => {
-      this._onAuthFailure(authMethods);
+    handlers.USERAUTH_FAILURE = (_p, authMethods, partialSuccess) => {
+      this._onAuthFailure(authMethods, partialSuccess);
     };
 
     handlers.USERAUTH_PK_OK = (_p, echoedAlgo, _keyData) => {
       // Sign with the algorithm we asked with; a server may echo the key type
       const keyAlgo = this._pkAlgo ?? echoedAlgo;
       // Server accepted our public key query, now send the actual auth with signature
-      if (this._agentCtx && this._agentKey && this._protocol) {
+      const auth = this._auth;
+      const protocol = this._protocol;
+      if (!auth || !protocol) return;
+      if (this._agentCtx && this._agentKey) {
         // Use agent to sign; an agent may ask a person for a passphrase
-        const protocol = this._protocol;
         const agentKey = this._agentKey;
         const agentCtx = this._agentCtx;
         this._whilePaused(() =>
-          protocol.authPKSignWithAgent(this._config.username, agentKey, agentCtx, keyAlgo)
+          protocol.authPKSignWithAgent(auth.username, agentKey, agentCtx, keyAlgo)
         ).catch((err: unknown) => {
           this._config.debug?.(`Agent sign error: ${(err as Error).message}`);
           // Try next agent key
           this._tryAgentAuth();
         });
-      } else if (this._privateKey && this._protocol) {
-        this._protocol.authPKSign(this._config.username, this._privateKey, keyAlgo)
-          .catch((err: unknown) => {
-            this.emit('error', err instanceof Error ? err : new Error(String(err)));
-            this.end();
-          });
+      } else if (auth.type === 'publickey') {
+        protocol.authPKSign(auth.username, auth.key, keyAlgo)
+          .catch((err: unknown) => this._abortAuth(err));
       }
     };
 
@@ -707,6 +750,14 @@ export class Client extends EventEmitter<ClientEvents> {
 
     handlers.USERAUTH_INFO_REQUEST = (_p, name, instructions, prompts) => {
       // Server is requesting keyboard-interactive input
+      const prompt = this._auth?.type === 'keyboard-interactive' ? this._auth.prompt : undefined;
+      if (prompt) {
+        const protocol = this._protocol;
+        this._ask<string[]>((finish) => prompt(name, instructions, '', prompts, finish)).then(
+          (responses) => protocol?.authInfoResponse(responses),
+        ).catch((err: unknown) => this._abortAuth(err));
+        return;
+      }
       const finish = (responses: string[]) => {
         this._protocol?.authInfoResponse(responses);
       };
@@ -811,9 +862,16 @@ export class Client extends EventEmitter<ClientEvents> {
       this._chanReplies.get(recipient)?.shift()?.(false);
     };
 
-    handlers.CHANNEL_REQUEST = (_p, recipient, type, _wantReply, data) => {
+    handlers.CHANNEL_REQUEST = (_p, recipient, type, wantReply, data) => {
       const channel = this._chanMgr.get(recipient);
       if (typeof channel !== 'object' || channel === null) return;
+
+      // None of the requests that want an answer is one the client serves. OpenSSH's sshd
+      // asks (keepalive@openssh.com) to learn whether the client is alive.
+      const { id, state } = (channel as Channel).outgoing;
+      if (wantReply && id !== undefined && (state === 'open' || state === 'eof')) {
+        this._protocol?.channelFailure(id);
+      }
 
       const chan = channel as Channel;
       if (type === 'exit-status' && typeof data === 'number') {
@@ -946,135 +1004,208 @@ export class Client extends EventEmitter<ClientEvents> {
    * Start authentication
    */
   private _startAuth() {
-    // Our methods in the order they are tried; 'none' first to learn what the
-    // server allows, password last as OpenSSH does
-    const methods: AuthMethod[] = ['none'];
-    if (this._privateKey) methods.push('publickey');
-    if (this._agent) methods.push('agent');
-    if (this._privateKey && this._config.localHostname && this._config.localUsername) {
-      methods.push('hostbased');
-    }
-    if (this._config.tryKeyboard) methods.push('keyboard-interactive');
-    if (this._config.password !== undefined) methods.push('password');
+    const { authHandler, tryKeyboard } = this._config;
+    // 'none' first to learn what the server allows, password last as OpenSSH does
+    const methods: AuthMethod[] = Array.isArray(authHandler) ? authHandler : [
+      'none',
+      'publickey',
+      'agent',
+      'hostbased',
+      ...(tryKeyboard ? ['keyboard-interactive' as const] : []),
+      'password',
+    ];
 
-    this._authPending = methods;
+    this._authPending = methods.map((method) => this._configuredAuth(method))
+      .filter((auth) => auth !== undefined);
+    this._auth = undefined;
     this._authAllowed = [];
-    this._passwordAttempt = 0;
+    this._authPartial = false;
     this._tryNextAuth();
+  }
+
+  /**
+   * The attempt at a method with what the configuration has for it, if it has that
+   */
+  private _configuredAuth(method: AuthMethod): AuthRequest | undefined {
+    const { username, password, localHostname, localUsername } = this._config;
+    const key = this._privateKey;
+    switch (method) {
+      case 'none':
+      case 'keyboard-interactive':
+        return { type: method, username };
+      case 'publickey':
+        return key && { type: method, username, key };
+      case 'agent':
+        return this._agent && { type: method, username, agent: this._agent };
+      case 'hostbased':
+        return key && localHostname && localUsername
+          ? { type: method, username, key, localHostname, localUsername }
+          : undefined;
+      case 'password':
+        return password === undefined ? undefined : { type: method, username, password };
+    }
   }
 
   /**
    * The server rejected the current attempt: retry within the method while it
-   * has more to offer (agent keys, password attempts), otherwise move on
+   * has more to offer (agent keys, password attempts), otherwise move on. An
+   * authHandler function chooses anew once a method has succeeded in part.
    */
-  private _onAuthFailure(allowed: string[]) {
+  private _onAuthFailure(allowed: string[], partialSuccess: boolean) {
     this._authAllowed = allowed;
+    this._authPartial = partialSuccess;
 
-    if (this._authCurrent === 'agent' && this._agentCtx && allowed.includes('publickey')) {
-      this._tryAgentAuth();
-      return;
-    }
+    if (!partialSuccess || typeof this._config.authHandler !== 'function') {
+      const auth = this._auth;
+      if (auth?.type === 'agent' && this._agentCtx && allowed.includes('publickey')) {
+        this._tryAgentAuth();
+        return;
+      }
 
-    if (
-      this._authCurrent === 'password' &&
-      typeof this._config.password === 'function' &&
-      this._passwordAttempt < (this._config.passwordAttempts ?? 3) &&
-      allowed.includes('password')
-    ) {
-      this._tryPasswordAuth();
-      return;
+      if (
+        auth?.type === 'password' &&
+        typeof auth.password === 'function' &&
+        this._passwordAttempt < (this._config.passwordAttempts ?? 3) &&
+        allowed.includes('password')
+      ) {
+        this._tryPasswordAuth(auth);
+        return;
+      }
     }
 
     this._tryNextAuth();
   }
 
   /**
-   * Try the next of our methods that the server allows; each is tried once
+   * Make the next attempt: the one an authHandler function chooses, or the first of
+   * ours that the server allows. Each of ours is made once; one that is not allowed
+   * yet stays, as a server that wants two methods may allow it after the first.
    */
   private _tryNextAuth() {
-    while (this._authPending.length > 0) {
-      const method = this._authPending.shift()!;
-      this._authCurrent = method;
-
-      // Until the first failure (usually 'none') we do not know what the server allows
-      const wire = method === 'agent' ? 'publickey' : method;
-      if (this._authAllowed.length > 0 && !this._authAllowed.includes(wire)) continue;
-
-      switch (method) {
-        case 'none':
-          this._protocol?.authNone(this._config.username);
-          return;
-
-        case 'publickey':
-          this._pkAlgo = this._keyAlgo(this._privateKey!);
-          this._protocol?.authPK(this._config.username, this._privateKey!, this._pkAlgo);
-          return;
-
-        case 'agent':
-          this._tryAgentAuth();
-          return;
-
-        case 'hostbased':
-          this._protocol?.authHostbased(
-            this._config.username,
-            this._privateKey!,
-            this._config.localHostname!,
-            this._config.localUsername || this._config.username,
-          );
-          return;
-
-        case 'keyboard-interactive':
-          this._protocol?.authKeyboard(this._config.username);
-          return;
-
-        case 'password':
-          this._tryPasswordAuth();
-          return;
-      }
+    const { authHandler } = this._config;
+    if (typeof authHandler === 'function') {
+      this._askAuthHandler(authHandler);
+      return;
     }
 
-    this._authCurrent = undefined;
+    // Until the first failure (usually 'none') we do not know what the server allows
+    const allowed = this._authAllowed;
+    const next = this._authPending.findIndex(({ type }) =>
+      allowed.length === 0 || allowed.includes(type === 'agent' ? 'publickey' : type)
+    );
+    if (next === -1) this._failAuth();
+    else this._sendAuth(this._authPending.splice(next, 1)[0]);
+  }
+
+  /**
+   * Make the attempt that an authHandler function chooses
+   */
+  private async _askAuthHandler(authHandler: AuthHandler) {
+    const protocol = this._protocol;
+    const context: AuthContext = {
+      username: this._config.username,
+      method: this._auth?.type,
+      partialSuccess: this._authPartial,
+      allowed: [...this._authAllowed],
+    };
+    try {
+      const next = await this._ask<AuthMethod | AuthRequest | false>((answer) =>
+        authHandler(context, answer)
+      );
+      if (!protocol || this._protocol !== protocol) return;
+
+      if (next === false) {
+        this._failAuth();
+        return;
+      }
+      const auth = typeof next === 'string' ? this._configuredAuth(next) : next;
+      if (!auth) throw new Error(`authHandler chose '${next}', which nothing is configured for`);
+      this._sendAuth(auth);
+    } catch (err) {
+      if (this._protocol === protocol) this._abortAuth(err);
+    }
+  }
+
+  /**
+   * Send an auth attempt
+   */
+  private _sendAuth(auth: AuthRequest) {
+    const protocol = this._protocol;
+    if (!protocol) return;
+
+    this._auth = auth;
+    this._agentCtx = undefined;
+    this._agentKey = undefined;
+    this._passwordAttempt = 0;
+
+    switch (auth.type) {
+      case 'none':
+        protocol.authNone(auth.username);
+        break;
+      case 'publickey':
+        this._pkAlgo = this._keyAlgo(auth.key);
+        protocol.authPK(auth.username, auth.key, this._pkAlgo);
+        break;
+      case 'agent':
+        this._tryAgentAuth();
+        break;
+      case 'hostbased':
+        protocol.authHostbased(auth.username, auth.key, auth.localHostname, auth.localUsername)
+          .catch((err: unknown) => this._abortAuth(err));
+        break;
+      case 'keyboard-interactive':
+        protocol.authKeyboard(auth.username);
+        break;
+      case 'password':
+        this._tryPasswordAuth(auth);
+        break;
+    }
+  }
+
+  /**
+   * End the connection: there is nothing more to authenticate with
+   */
+  private _failAuth() {
     const err = new Error('All configured authentication methods failed') as Error & {
       level: string;
     };
     err.level = 'client-authentication';
-    this.emit('error', err);
+    this._abortAuth(err);
+  }
+
+  /**
+   * End the connection with an error of the authentication
+   */
+  private _abortAuth(err: unknown) {
+    this.emit('error', err instanceof Error ? err : new Error(String(err)));
     this.end();
   }
 
   /**
-   * Send a password, asking the provider for it when one is configured
+   * Send a password, asking the provider for it when there is one
    */
-  private async _tryPasswordAuth() {
-    const password = this._config.password;
-    this._passwordAttempt++;
-
-    if (typeof password === 'string') {
-      this._passwordSent = password;
-      this._protocol?.authPassword(this._config.username, password);
-      return;
-    }
-    if (typeof password !== 'function') {
-      this._tryNextAuth();
-      return;
-    }
+  private async _tryPasswordAuth({ username, password }: PasswordAuth) {
+    const attempt = ++this._passwordAttempt;
 
     let value: string | false;
-    try {
-      value = await this._whilePaused(() => password(this._passwordAttempt));
-    } catch (err) {
-      this.emit('error', err instanceof Error ? err : new Error(String(err)));
-      this.end();
-      return;
+    if (typeof password === 'function') {
+      try {
+        value = await this._whilePaused(() => password(attempt));
+      } catch (err) {
+        this._abortAuth(err);
+        return;
+      }
+      if (!this._protocol) return;
+    } else {
+      value = password;
     }
-    if (!this._protocol) return;
 
     if (value === false) {
       this._tryNextAuth();
       return;
     }
     this._passwordSent = value;
-    this._protocol.authPassword(this._config.username, value);
+    this._protocol?.authPassword(username, value);
   }
 
   /**
@@ -1084,8 +1215,8 @@ export class Client extends EventEmitter<ClientEvents> {
   private async _changePassword(prompt: string) {
     let value: string | false = false;
     if (this.listenerCount('change password') > 0) {
-      value = await this._whilePaused(() =>
-        new Promise<string | false>((resolve) => this.emit('change password', prompt, resolve))
+      value = await this._ask<string | false>((answer) =>
+        this.emit('change password', prompt, answer)
       );
     } else {
       this._config.debug?.(
@@ -1098,7 +1229,11 @@ export class Client extends EventEmitter<ClientEvents> {
       this._tryNextAuth();
       return;
     }
-    this._protocol.authPassword(this._config.username, this._passwordSent, value);
+    this._protocol.authPassword(
+      this._auth?.username ?? this._config.username,
+      this._passwordSent,
+      value,
+    );
   }
 
   /**
@@ -1117,14 +1252,12 @@ export class Client extends EventEmitter<ClientEvents> {
    * Try agent authentication with the agent's next key
    */
   private async _tryAgentAuth() {
-    if (!this._agent) {
-      this._tryNextAuth();
-      return;
-    }
+    const auth = this._auth;
+    if (auth?.type !== 'agent') return;
 
     try {
       if (!this._agentCtx) {
-        this._agentCtx = new AgentContext(this._agent);
+        this._agentCtx = new AgentContext(auth.agent);
         await this._agentCtx.init();
       }
 
@@ -1132,7 +1265,7 @@ export class Client extends EventEmitter<ClientEvents> {
       if (key) {
         this._agentKey = key;
         this._pkAlgo = this._keyAlgo(key);
-        this._protocol?.authPK(this._config.username, key, this._pkAlgo);
+        this._protocol?.authPK(auth.username, key, this._pkAlgo);
         return;
       }
     } catch (err) {
@@ -1161,6 +1294,9 @@ export class Client extends EventEmitter<ClientEvents> {
         break;
       case 'forwarded-streamlocal@openssh.com':
         this._handleForwardedUnix(info);
+        break;
+      case 'auth-agent@openssh.com':
+        this._handleForwardedAgent(info);
         break;
       default:
         // Reject unknown channel types
@@ -1215,6 +1351,22 @@ export class Client extends EventEmitter<ClientEvents> {
     };
 
     this.emit('unix connection', info.data, accept, reject);
+  }
+
+  /**
+   * Answer a program on the server from the agent, if forwarding was asked for
+   */
+  private _handleForwardedAgent(info: { sender: number; window: number; packetSize: number }) {
+    if (!this._agentForwarding || !this._agent) {
+      this._protocol?.channelOpenFail(
+        info.sender,
+        CHANNEL_OPEN_FAILURE.ADMINISTRATIVELY_PROHIBITED,
+        'Agent forwarding was not asked for',
+        '',
+      );
+      return;
+    }
+    serveAgent(this._agent, this._acceptChannel(info), this._config.debug);
   }
 
   /**
@@ -1381,10 +1533,33 @@ export class Client extends EventEmitter<ClientEvents> {
   }
 
   /**
+   * Whether a command or shell gets the agent forwarded; throws without an agent to forward
+   */
+  private _forwardsAgent(options?: { agentForward?: boolean }): boolean {
+    const forwards = options?.agentForward ?? this._config.agentForward ?? false;
+    if (forwards && !this._agent) {
+      throw new Error('You must set a valid agent to allow agent forwarding');
+    }
+    return forwards;
+  }
+
+  /**
+   * Ask the server to forward the agent to what is about to run on a session's channel
+   */
+  private _requestAgentForwarding(channel: Channel) {
+    this._agentForwarding = true;
+    this._protocol?.authAgentRequest(channel.outgoing.id!);
+    this._channelReply(channel.incoming.id!).then((ok) => {
+      if (!ok) this._config.debug?.('The server refused to forward the agent');
+    });
+  }
+
+  /**
    * Execute a command on the server
    */
   exec(command: string, options?: ExecOptions): Promise<ClientChannel> {
     return new Promise((resolve, reject) => {
+      const agentForward = this._forwardsAgent(options);
       this._openChannel('session', (err, channel) => {
         if (err) return reject(err);
 
@@ -1409,11 +1584,7 @@ export class Client extends EventEmitter<ClientEvents> {
           );
         }
 
-        // Request agent forwarding if specified
-        if (options?.agentForward) {
-          this._protocol?.authAgentRequest(channel.outgoing.id!);
-          this._channelReply(channel.incoming.id!);
-        }
+        if (agentForward) this._requestAgentForwarding(channel);
 
         // Execute command
         this._protocol?.exec(channel.outgoing.id!, command, true);
@@ -1435,6 +1606,7 @@ export class Client extends EventEmitter<ClientEvents> {
    */
   shell(options?: ShellOptions): Promise<ClientChannel> {
     return new Promise((resolve, reject) => {
+      const agentForward = this._forwardsAgent(options);
       this._openChannel('session', (err, channel) => {
         if (err) return reject(err);
 
@@ -1461,11 +1633,7 @@ export class Client extends EventEmitter<ClientEvents> {
           );
         }
 
-        // Request agent forwarding if specified
-        if (options?.agentForward) {
-          this._protocol?.authAgentRequest(channel.outgoing.id!);
-          this._channelReply(channel.incoming.id!);
-        }
+        if (agentForward) this._requestAgentForwarding(channel);
 
         // Start shell
         this._protocol?.shell(channel.outgoing.id!, true);

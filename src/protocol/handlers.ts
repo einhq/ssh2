@@ -719,7 +719,7 @@ export function createMessageHandlers(): MessageHandler[] {
     const handler = self._handlers.GLOBAL_REQUEST;
     if (handler) {
       handler(self, name!, wantReply!, data);
-    } else {
+    } else if (wantReply) {
       self.requestFailure();
     }
   };

@@ -100,7 +100,8 @@ export class OpenSSHAgent extends BaseAgent {
     // Write message with length prefix
     const lenBuf = allocBytes(4);
     writeUInt32BE(lenBuf, message.length, 0);
-    await conn.write(concatBytes([lenBuf, message]));
+    let unsent = concatBytes([lenBuf, message]);
+    while (unsent.length > 0) unsent = unsent.subarray(await conn.write(unsent));
 
     // Read response length
     const respLenBuf = new Uint8Array(4);
@@ -397,7 +398,7 @@ export class AgentContext {
 export interface AgentProtocolEvents {
   error: [Error];
   identities: [AgentInboundRequest];
-  sign: [AgentInboundRequest, ParsedKey, Uint8Array, { hash?: string }];
+  sign: [AgentInboundRequest, ParsedKey, Uint8Array, SignOptions];
 }
 
 /**
@@ -441,7 +442,6 @@ export class AgentProtocol extends EventEmitter<AgentProtocolEvents> {
   private isClient: boolean;
   private buffer: Uint8Array | null = null;
   private messageLen = -1;
-  private requests: AgentInboundRequest[] = [];
   private pendingCallbacks: Map<
     number,
     { type: number; resolve: (value: unknown) => void; reject: (err: Error) => void }
@@ -512,7 +512,6 @@ export class AgentProtocol extends EventEmitter<AgentProtocolEvents> {
         // Handle client requests
         if (msgType === SSH_AGENTC_REQUEST_IDENTITIES) {
           const req = new AgentInboundRequest(msgType);
-          this.requests.push(req);
           this.emit('identities', req);
         } else if (msgType === SSH_AGENTC_SIGN_REQUEST) {
           binaryParser.init(buffer, msgStart);
@@ -523,16 +522,14 @@ export class AgentProtocol extends EventEmitter<AgentProtocolEvents> {
 
           if (keyBlob === undefined || signData === undefined || flagsVal === undefined) {
             const req = new AgentInboundRequest(msgType);
-            this.requests.push(req);
             responses.push(this.createFailureResponse(req));
           } else {
             const pubKey = parseKey(keyBlob);
             if (pubKey instanceof Error) {
               const req = new AgentInboundRequest(msgType);
-              this.requests.push(req);
               responses.push(this.createFailureResponse(req));
             } else {
-              const flags: { hash?: string } = {};
+              const flags: SignOptions = {};
               let ctx: string | undefined;
 
               if (pubKey.type === 'ssh-rsa') {
@@ -549,13 +546,11 @@ export class AgentProtocol extends EventEmitter<AgentProtocolEvents> {
               }
 
               const req = new AgentInboundRequest(msgType, ctx);
-              this.requests.push(req);
               this.emit('sign', req, pubKey, signData, flags);
             }
           }
         } else {
           const req = new AgentInboundRequest(msgType);
-          this.requests.push(req);
           responses.push(this.createFailureResponse(req));
         }
       }

@@ -1547,6 +1547,15 @@ export class Connection extends EventEmitter<ConnectionEvents> {
   }
 
   /**
+   * Open a channel to the client's agent, once a session's 'auth-agent' was accepted
+   * (OpenSSH extension). It speaks the agent protocol.
+   */
+  openssh_authAgent(cb: (err?: Error, channel?: Channel) => void): this {
+    this._openChannel('auth-agent@openssh.com', {}, cb);
+    return this;
+  }
+
+  /**
    * Rekey the connection
    */
   rekey(cb?: (err?: Error) => void): void {
@@ -1606,6 +1615,9 @@ export class Connection extends EventEmitter<ConnectionEvents> {
           PACKET_SIZE,
           opts as { socketPath: string },
         );
+        break;
+      case 'auth-agent@openssh.com':
+        this._protocol.channelOpen(type, localChan, MAX_WINDOW, PACKET_SIZE);
         break;
       default:
         throw new Error(`Unsupported channel type: ${type}`);

@@ -471,10 +471,11 @@ import { Client, generateKeyPair, parseKey, Server } from 'jsr:@ein/ssh2-ts';
 
 - **end**() - The socket was disconnected.
 
-- **error**(err: Error) - An error occurred. A `level` property indicates `'client-socket'` for
-  socket-level errors, `'client-ssh'` for SSH disconnection messages, `'client-timeout'` when
-  `readyTimeout` or keepalives expire, and `'client-authentication'` once every configured auth
-  method has been tried once (and a password provider `passwordAttempts` times) and failed.
+- **error**(err: Error) - An error occurred. Its `level` property is `'client-timeout'` when
+  `readyTimeout` or keepalives expired, and `'client-authentication'` once every configured auth
+  method has been tried once (and a password provider `passwordAttempts` times) and failed, or
+  `authHandler` gave up. Other errors have no `level`; one for the server's disconnect message has
+  its reason in `code`.
 
 - **handshake**(negotiated: NegotiatedAlgorithms) - Emitted when a handshake has completed (either
   initial or rekey). `negotiated` contains the negotiated algorithms:
@@ -516,8 +517,8 @@ import { Client, generateKeyPair, parseKey, Server } from 'jsr:@ein/ssh2-ts';
   | `passwordAttempts`  | number                                                       | `3`           | How many times a password provider is asked                                                                                                                                           |
   | `privateKey`        | string \| Uint8Array \| ParsedKey                            |               | Private key for key-based auth                                                                                                                                                        |
   | `passphrase`        | string                                                       |               | Passphrase for encrypted private key                                                                                                                                                  |
-  | `agent`             | string                                                       |               | Path to ssh-agent UNIX socket                                                                                                                                                         |
-  | `agentForward`      | boolean                                                      | `false`       | Enable agent forwarding                                                                                                                                                               |
+  | `agent`             | string \| Agent                                              |               | Path to ssh-agent's UNIX socket, or an [agent](#agent) of your own                                                                                                                    |
+  | `agentForward`      | boolean                                                      | `false`       | Forward the agent to every command and shell that does not say otherwise; needs `agent`. See [Agent forwarding](#agent-forwarding)                                                    |
   | `hostHash`          | string                                                       |               | Hash algorithm for hostVerifier (e.g. `'sha256'`)                                                                                                                                     |
   | `hostVerifier`      | (key: Uint8Array \| string) => boolean \| Promise\<boolean\> |               | Host key verification function. **If omitted, the server host key is accepted without verification, leaving the connection open to man-in-the-middle attacks** (a warning is logged). |
   | `algorithms`        | AlgorithmConfig                                              |               | Override default algorithms                                                                                                                                                           |
@@ -525,9 +526,10 @@ import { Client, generateKeyPair, parseKey, Server } from 'jsr:@ein/ssh2-ts';
   | `keepaliveInterval` | number                                                       | `0`           | Keepalive interval (ms)                                                                                                                                                               |
   | `keepaliveCountMax` | number                                                       | `3`           | Max unanswered keepalives                                                                                                                                                             |
   | `transport`         | Transport                                                    |               | Transport to use instead of a new TCP connection, such as a `forwardOut()` channel                                                                                                    |
-  | `strictVendor`      | boolean                                                      | `true`        | Strict server vendor check                                                                                                                                                            |
   | `tryKeyboard`       | boolean                                                      | `false`       | Try keyboard-interactive auth                                                                                                                                                         |
-  | `authHandler`       | AuthHandler                                                  |               | Custom authentication handler                                                                                                                                                         |
+  | `localHostname`     | string                                                       |               | This host's name, for hostbased auth with `privateKey`                                                                                                                                |
+  | `localUsername`     | string                                                       |               | The user's name on this host, for hostbased auth                                                                                                                                      |
+  | `authHandler`       | AuthMethod[] \| AuthHandler                                  |               | The auth methods to try, in order, or a function that chooses each attempt. See [Authentication order](#authentication-order)                                                         |
   | `debug`             | (msg: string) => void                                        |               | Debug logging function                                                                                                                                                                |
 
 - **end**(): void - Disconnects the socket.
@@ -535,10 +537,11 @@ import { Client, generateKeyPair, parseKey, Server } from 'jsr:@ein/ssh2-ts';
 - **exec**(command: string, options?: ExecOptions): Promise\<Channel\> - Executes a command on the
   server. Options:
 
-  | Property | Type                  | Description           |
-  | -------- | --------------------- | --------------------- |
-  | `env`    | object                | Environment variables |
-  | `pty`    | boolean \| PtyOptions | Allocate a pseudo-TTY |
+  | Property       | Type                  | Description                                                          |
+  | -------------- | --------------------- | -------------------------------------------------------------------- |
+  | `env`          | object                | Environment variables                                                |
+  | `pty`          | boolean \| PtyOptions | Allocate a pseudo-TTY                                                |
+  | `agentForward` | boolean               | Forward the agent, or not (default: the connection's `agentForward`) |
 
 - **shell**(options?: ShellOptions): Promise\<Channel\> - Starts an interactive shell session.
   Options support `pty` (pseudo-TTY settings or `false`), `env`, and `agentForward`.
@@ -564,6 +567,63 @@ import { Client, generateKeyPair, parseKey, Server } from 'jsr:@ein/ssh2-ts';
 
 - **openssh_forwardOutStreamLocal**(socketPath: string): Promise\<Channel\> - OpenSSH extension:
   open a UNIX domain socket connection.
+
+#### Authentication order
+
+By itself the client asks what the server allows (`none`), then tries `publickey`, `agent`,
+`hostbased`, `keyboard-interactive` and `password`: those that are configured and that the server
+allows, each once. `authHandler` replaces that.
+
+A list is an order of your own: `authHandler: ['password', 'publickey']`. Only what is in it is
+tried, with what the configuration has for it, and a method with nothing configured or that the
+server does not allow is passed over. `keyboard-interactive` needs no `tryKeyboard` there.
+
+A function is called before the first attempt and after each one that did not let the user in. It
+gets `{ username, method, partialSuccess, allowed }`: the method just tried (`undefined` at first),
+whether the server accepted it and wants another one too, and the methods the server says can go on
+(empty at first). It answers with the name of a method, with a request that has credentials of its
+own, or with `false` to give up. The ready timeout waits for it.
+
+```ts
+import { Client } from 'jsr:@ein/ssh2-ts';
+
+const conn = new Client();
+await conn.connect({
+  host: '192.168.100.100',
+  username: 'frylock',
+  privateKey: await Deno.readTextFile('/path/to/my/key'),
+  authHandler: ({ username, method, partialSuccess }, next) => {
+    if (method === undefined) next('publickey');
+    else if (method === 'publickey' && partialSuccess) {
+      next({
+        type: 'keyboard-interactive',
+        username,
+        prompt: (_name, _instructions, _lang, prompts, finish) =>
+          finish(prompts.map(({ prompt: question }) => prompt(question) ?? '')),
+      });
+    } else next(false);
+  },
+});
+```
+
+| `type`                   | A request's credentials, beside `username`                                     |
+| ------------------------ | ------------------------------------------------------------------------------ |
+| `'none'`                 |                                                                                |
+| `'password'`             | `password`: a string, or a provider as in the configuration                    |
+| `'publickey'`            | `key`: a private key from `parseKey()`                                         |
+| `'agent'`                | `agent`: a socket's path or an agent, whose keys are tried in turn             |
+| `'hostbased'`            | `key`, `localHostname`, `localUsername`                                        |
+| `'keyboard-interactive'` | `prompt`: answers the server; without it the event `keyboard-interactive` does |
+
+Servers, OpenSSH's among them, disconnect a client whose `username` changes between attempts.
+
+#### Agent forwarding
+
+With `agentForward`, programs on the server (`ssh`, `git`) use the `agent` of the client: they can
+list its keys and have it sign. Nothing else is passed on, so they cannot add or remove keys. Anyone
+who is root on the server can use the agent the same way while the connection lasts, so forward it
+only to servers you trust. OpenSSH's server gives a forwarded agent to every later command on the
+connection too, also to one with `agentForward: false`.
 
 ### Server
 
@@ -644,6 +704,9 @@ import { Client, generateKeyPair, parseKey, Server } from 'jsr:@ein/ssh2-ts';
 - **openssh_forwardOutStreamLocal**(socketPath: string, callback: function): void - Alert client of
   incoming UNIX socket connection.
 
+- **openssh_authAgent**(callback: function): void - Open a channel to the client's agent, once a
+  session's `auth-agent` was accepted. It speaks the agent protocol.
+
 - **rekey**(callback?: function): void - Initiate a rekey.
 
 - **x11**(originAddr: string, originPort: number, callback: function): void - Alert client of
@@ -677,7 +740,8 @@ import { Client, generateKeyPair, parseKey, Server } from 'jsr:@ein/ssh2-ts';
 
 - **signal**(accept, reject, info: { name: string }) - Client sent a signal.
 
-- **auth-agent**(accept, reject) - Client wants agent forwarding.
+- **auth-agent**(accept, reject) - Client wants agent forwarding. Once accepted,
+  `connection.openssh_authAgent()` opens a channel to its agent.
 
 - **subsystem**(accept, reject, info: { name: string }) - Client wants a subsystem.
 
@@ -770,7 +834,7 @@ Server-specific (for exec/shell):
 - **BaseAgent** - Base class for creating custom agents. Implement `getIdentities()` and
   `sign(pubKey, data, options)`, which return Promises.
 
-- **AgentProtocol**(isClient: boolean) - Duplex stream for OpenSSH agent protocol communication.
+- **AgentProtocol**(isClient: boolean) - Parses and builds the messages of OpenSSH's agent protocol.
 
 - **createAgent**(path: string) - Creates an OpenSSHAgent for the given socket path.
 

@@ -13,6 +13,7 @@ import { assertEquals, assertExists } from '@std/assert';
 
 import type { Channel } from '../src/Channel.ts';
 import { Client } from '../src/client.ts';
+import { BaseAgent } from '../src/agent.ts';
 import { type Connection, Server, type ServerAuthContext, type Session } from '../src/server.ts';
 import {
   clearMustCallChecks,
@@ -122,6 +123,7 @@ async function connectWithPasswordAuth(
       port: addr.port,
       username: 'foo',
       password: 'bar',
+      agent: new BaseAgent(),
       debug: debug ? (msg: string) => console.log(`[${title}][CLIENT]`, msg) : undefined,
     }).catch(reject);
   });

@@ -646,6 +646,13 @@ Deno.test('GLOBAL_REQUEST: no handler calls requestFailure', () => {
   assertEquals(calls[0].name, 'requestFailure');
 });
 
+Deno.test('GLOBAL_REQUEST: no handler answers nothing when no reply is wanted', () => {
+  const { proto, calls } = mockProtocol({ GLOBAL_REQUEST: undefined });
+  const p = payload(MESSAGE.GLOBAL_REQUEST, sshString('hostkeys-00@openssh.com'), bool(false));
+  handlers[MESSAGE.GLOBAL_REQUEST](proto, p);
+  assertEquals(calls, []);
+});
+
 Deno.test('GLOBAL_REQUEST: malformed triggers fatal error', () => {
   const { proto, errors } = mockProtocol();
   const p = payload(
